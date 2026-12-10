@@ -7136,7 +7136,7 @@ export class CodingAgent extends CodingAgentBase {
       log("warn", "Scratch cleanup R2 sweep failed", { facetName: payload.facetName, err: err instanceof Error ? err.message : String(err) });
     }
     try {
-      this.deleteSubAgent(TaskAgent, payload.facetName);
+      await this.deleteSubAgent(TaskAgent, payload.facetName);
     } catch (err) {
       log("warn", "deleteSubAgent failed during scratch cleanup", { facetName: payload.facetName, err: err instanceof Error ? err.message : String(err) });
     }
