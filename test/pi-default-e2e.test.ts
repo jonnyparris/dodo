@@ -241,7 +241,8 @@ describe("pi is the default engine", () => {
     await inDO(await agent(id), async (_i, state) => {
       // Replace the new table with the exact 0.8.7 one: a finished fiber and
       // one cut off mid-prompt by the deploy.
-      state.storage.sql.exec("DROP TABLE cf_agents_fibers");
+      // (agents 0.35 keeps fibers in its Tasks store; the table may be gone.)
+      state.storage.sql.exec("DROP TABLE IF EXISTS cf_agents_fibers");
       state.storage.sql.exec(`CREATE TABLE cf_agents_fibers (
         id TEXT PRIMARY KEY NOT NULL, callback TEXT NOT NULL, payload TEXT, snapshot TEXT,
         status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running', 'completed', 'failed', 'interrupted', 'cancelled')),
@@ -265,8 +266,9 @@ describe("pi is the default engine", () => {
     const { promptId } = await json<{ promptId: string }>(await send(`/session/${id}/prompt`, { content: "after upgrade" }));
     expect((await waitForPrompt(id, promptId)).status).toBe("completed");
     await inDO(await agent(id), async (_i, state) => {
+      // The 0.8.7 table is gone, not carried into the SDK's fiber import.
       const cols = Array.from(state.storage.sql.exec("SELECT name FROM pragma_table_info('cf_agents_fibers')")).map((r) => r.name);
-      expect(cols).toContain("fiber_id");
+      expect(cols).not.toContain("callback");
     });
   });
 
@@ -290,8 +292,16 @@ describe("pi is the default engine", () => {
         state.storage.sql.exec("INSERT INTO cron_jobs (schedule_id, description, prompt, created_at) VALUES (?, ?, ?, 1)", sid, d, p);
       }
     });
-    // A 0.8.7 object has no schedule schema version yet.
-    await inDO(await agent(id), async (_i, state) => { await state.storage.delete("cf_agents:schedules_schema_version"); });
+    // A 0.8.7 object has no schedule schema version yet: neither the old key
+    // nor (agents >= 0.35) the scheduler's entry in the shared version record.
+    await inDO(await agent(id), async (_i, state) => {
+      await state.storage.delete("cf_agents:schedules_schema_version");
+      const versions = state.storage.kv.get<Record<string, number>>("cf_agents:schema_versions");
+      if (versions) {
+        delete versions.scheduler;
+        state.storage.kv.put("cf_agents:schema_versions", versions);
+      }
+    });
     // Evict: the next wake runs Lifecycle startup, which migrates the table.
     await evictDurableObject(await agent(id));
     const { jobs } = await json<{ jobs: Array<{ id: string; nextRunAt: string | null; scheduleType: string }> }>(await call(`/session/${id}/cron`));

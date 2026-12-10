@@ -1414,7 +1414,8 @@ export class CodingAgent extends CodingAgentBase {
    */
   private async failInterruptedInlinePrompt(): Promise<void> {
     const promptId = this.control.readActivePromptId();
-    if (!promptId || this.readPromptFiberId(promptId) || this.hasFiberForPrompt(promptId)) return;
+    if (!promptId || this.readPromptFiberId(promptId) || (await this.hasFiberForPrompt(promptId))) return;
+    if (this.control.readActivePromptId() !== promptId) return; // finished or replaced while we asked the SDK
     log("warn", "failing an inline prompt interrupted by a restart", { sessionId: this.sessionId(), promptId });
     try {
       await this.finishPrompt(promptId, { error: "Interrupted: the session restarted while this prompt was running", status: "failed" });
@@ -4118,20 +4119,20 @@ export class CodingAgent extends CodingAgentBase {
     return state;
   }
 
-  /** A live SDK fiber was started for this prompt (its fiber_id may not be on the prompt row yet). */
-  private hasFiberForPrompt(promptId: string): boolean {
-    const sql = this.ctx.storage.sql;
+  /**
+   * A live SDK fiber was started for this prompt (its fiber_id may not be on
+   * the prompt row yet). Asks the SDK: agents 0.35 keeps fibers in its Tasks
+   * store and drops `cf_agents_fibers` after carrying its rows over.
+   */
+  private async hasFiberForPrompt(promptId: string): Promise<boolean> {
     try {
-      if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cf_agents_fibers'").toArray().length) return false;
       // Only fibers the SDK will still recover; a terminal one will never finish the prompt.
-      return sql.exec(
-        "SELECT 1 FROM cf_agents_fibers WHERE status IN ('pending', 'running', 'interrupted') AND (CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.promptId') END) = ? LIMIT 1",
-        promptId,
-      ).toArray().length > 0;
+      const live = await this.listFibers({ name: "runFiberPrompt", status: ["pending", "running", "interrupted"], limit: 100 });
+      return live.some((fiber) => fiber.metadata?.promptId === promptId);
     } catch (error) {
       // Can't tell: leave the prompt alone rather than fail a live one (if the
-      // table stays unreadable, the session stays busy until someone aborts).
-      log("warn", "could not read the fiber table", { sessionId: this.sessionId(), promptId, error: String(error) });
+      // ledger stays unreadable, the session stays busy until someone aborts).
+      log("warn", "could not list fibers", { sessionId: this.sessionId(), promptId, error: String(error) });
       return true;
     }
   }

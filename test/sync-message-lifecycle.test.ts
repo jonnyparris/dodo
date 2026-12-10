@@ -188,12 +188,13 @@ describe("sync /message through the session lifecycle", () => {
     await inDO(stub, async (agent) => {
       agent.control.beginPrompt("fiber-no-id", "t");
       agent.ctx.storage.sql.exec("INSERT INTO prompts (id, session_id, content, status, created_at, updated_at) VALUES ('fiber-no-id', ?, 'x', 'queued', 0, 0)", id);
-      agent.ctx.storage.sql.exec("INSERT INTO cf_agents_fibers (fiber_id, name, status, metadata_json, created_at) VALUES ('fib_2', 'runFiberPrompt', 'interrupted', ?, 0)", JSON.stringify({ promptId: "fiber-no-id" }));
+      // A real SDK fiber (agents 0.35 keeps them in its Tasks store), held running.
+      await agent.startFiber("runFiberPrompt", () => new Promise<void>((release) => { agent.__releaseFiber = release; }), { metadata: { promptId: "fiber-no-id" } });
       await agent.failInterruptedInlinePrompt();
     });
     expect(await inDO(stub, async (agent) => agent.control.readActivePromptId())).toBe("fiber-no-id");
     await inDO(stub, async (agent) => {
-      agent.ctx.storage.sql.exec("DELETE FROM cf_agents_fibers WHERE fiber_id = 'fib_2'");
+      agent.__releaseFiber();
       agent.ctx.storage.sql.exec("UPDATE prompts SET status = 'completed' WHERE id = 'fiber-no-id'");
       agent.control.endPrompt();
     });
@@ -203,9 +204,9 @@ describe("sync /message through the session lifecycle", () => {
       agent.control.beginPrompt("inline-orphan", "t");
       agent.ctx.storage.sql.exec("INSERT INTO prompts (id, session_id, content, status, created_at, updated_at) VALUES ('inline-orphan', ?, 'x', 'running', 0, 0)", id);
       // A terminal fiber for it won't finish it either.
-      agent.ctx.storage.sql.exec("INSERT INTO cf_agents_fibers (fiber_id, name, status, metadata_json, created_at) VALUES ('fib_3', 'runFiberPrompt', 'completed', ?, 0)", JSON.stringify({ promptId: "inline-orphan" }));
-      // A live fiber row with malformed metadata doesn't break the lookup.
-      agent.ctx.storage.sql.exec("INSERT INTO cf_agents_fibers (fiber_id, name, status, metadata_json, created_at) VALUES ('fib_4', 'other', 'interrupted', 'not json', 0)");
+      await agent.startFiber("runFiberPrompt", async () => {}, { metadata: { promptId: "inline-orphan" }, waitForCompletion: true });
+      // A live fiber with another name and no promptId doesn't break the lookup.
+      await agent.startFiber("other", () => new Promise<void>((release) => { agent.__releaseOther = release; }));
     });
     const queued = await json<{ position?: number }>(await send(`/session/${id}/prompt`, { content: "queued behind the orphan" }));
     expect(queued.position).toBe(1);
@@ -214,7 +215,7 @@ describe("sync /message through the session lifecycle", () => {
     const orphan = (await prompts(id)).find((p) => p.id === "inline-orphan");
     expect(orphan?.status).toBe("failed");
     expect(orphan?.error).toMatch(/restarted/);
-    await inDO(stub, async (agent) => agent.ctx.storage.sql.exec("DELETE FROM cf_agents_fibers WHERE fiber_id IN ('fib_3', 'fib_4')"));
+    await inDO(stub, async (agent) => agent.__releaseOther());
     await waitFor(async () => (await prompts(id)).filter((p) => p.status === "completed").length >= 3, "the queued prompt to drain");
     await waitFor(async () => (await inDO(stub, async (agent) => agent.control.readActivePromptId())) === null, "the session to go idle");
   });
