@@ -17,7 +17,7 @@ const questionSchema = z.object({
   levels: z.array(z.string().min(1)).min(2).max(10).optional().describe("score: rubric levels, lowest first"),
 });
 
-export function createImageCheckTool(opts: { ai: Ai; resolveImage: ResolveImage }) {
+export function createImageCheckTool(opts: { ai: Ai; resolveImage: ResolveImage; gatewayId?: string }) {
   return tool({
     description:
       "Answer questions about images with Clef, a fast decision model (~0.3 s, near-free). " +
@@ -32,17 +32,17 @@ export function createImageCheckTool(opts: { ai: Ai; resolveImage: ResolveImage 
         questions: z.array(questionSchema).min(1).max(16),
       }),
     ),
-    execute: async ({ images, context, questions }) => {
-      const urls: string[] = [];
+    execute: async ({ images, context, questions }, { abortSignal }) => {
+      const resolved: Array<{ mediaType: string; data: string }> = [];
       for (const ref of images) {
         const r = await opts.resolveImage(ref);
         if ("error" in r) return { error: `${ref}: ${r.error}` };
         if (!CLEF_IMAGE_TYPES.has(r.mediaType)) return { error: `${ref}: ${r.mediaType} not supported (png, jpeg, webp)` };
-        urls.push(r.dataUrl);
+        resolved.push({ mediaType: r.mediaType, data: r.dataUrl });
       }
       const mapped: Record<string, ClefQuestion> = {};
       for (const q of questions) {
-        if (q.kind === "yes_no") mapped[q.id] = { type: "noul", instructions: q.question };
+        if (q.kind === "yes_no") mapped[q.id] = { type: "boolean", instructions: q.question };
         else if (q.kind === "choice") {
           if (!q.options) return { error: `question '${q.id}': choice needs options` };
           mapped[q.id] = { type: "choice", instructions: q.question, criteria: Object.fromEntries(q.options.map((o) => [o, o])) };
@@ -52,7 +52,7 @@ export function createImageCheckTool(opts: { ai: Ai; resolveImage: ResolveImage 
         }
       }
       try {
-        const { answers } = await runClef(opts.ai, { state: context?.trim() || "The attached image(s).", questions: mapped, images: urls });
+        const { answers } = await runClef(opts.ai, { state: context?.trim() || "The attached image(s).", questions: mapped, images: resolved }, { gatewayId: opts.gatewayId, abortSignal });
         return { answers: Object.fromEntries(Object.entries(answers).map(([id, a]) => [id, summarize(a)])) };
       } catch (err) {
         return { error: `Clef failed: ${err instanceof Error ? err.message : String(err)}` };
@@ -63,12 +63,21 @@ export function createImageCheckTool(opts: { ai: Ai; resolveImage: ResolveImage 
 
 const round = (n: number) => Math.round(n * 1000) / 1000;
 
+/**
+ * What the model sees. yes_no → `{ yes }`; choice → `{ answer, top }`;
+ * score → `{ score, top }`. `top` is the five likeliest options (score:
+ * level indices). `confidence` (choice, score) and `legend` (score) are
+ * Clef extras that ride in provider metadata: present when Clef sent them.
+ */
 function summarize(a: ClefAnswer) {
-  if (a.type === "noul") return { yes: round(a.noul) };
-  const top = Object.entries(a.probabilities)
-    .sort((x, y) => y[1] - x[1])
-    .slice(0, 5)
-    .map(([k, p]) => [k, round(p)]);
-  if (a.type === "choice") return { answer: a.choice, confidence: round(a.confidence), top: Object.fromEntries(top) };
-  return { score: round(a.score), confidence: round(a.confidence), legend: a.legend };
+  if (a.type === "boolean") return { yes: round(a.probability) };
+  const top = Object.fromEntries(
+    Object.entries(a.probabilities ?? {})
+      .sort((x, y) => y[1] - x[1])
+      .slice(0, 5)
+      .map(([k, p]) => [k, round(p)]),
+  );
+  const confidence = a.confidence !== undefined ? { confidence: round(a.confidence) } : {};
+  if (a.type === "choice") return { answer: a.choice, ...confidence, top };
+  return { score: round(a.score), ...confidence, top, ...(a.legend ? { legend: a.legend } : {}) };
 }

@@ -102,6 +102,7 @@ import { epochToIso, nowEpoch, type SqlRow } from "./sql-helpers";
 import { TaskAgent, type TaskInvokeOpts, type TaskInvokeResult } from "./task-agent";
 import { DodoAgentBase } from "./agent-base";
 import { classifyImageIntent } from "./clef";
+import { bindingGatewayId } from "./cloudflare-ai";
 import type { FiberContext, FiberRecoveryContext, FiberRecoveryResult } from "agents";
 import type { SnapshotV2 } from "./transcript";
 import {
@@ -1415,7 +1416,9 @@ export class CodingAgent extends CodingAgentBase {
   private async failInterruptedInlinePrompt(): Promise<void> {
     const promptId = this.control.readActivePromptId();
     if (!promptId || this.readPromptFiberId(promptId) || (await this.hasFiberForPrompt(promptId))) return;
-    if (this.control.readActivePromptId() !== promptId) return; // finished or replaced while we asked the SDK
+    // Finished or replaced while we asked the SDK. lifecycle.finish would
+    // ignore it anyway; this keeps the warning below honest.
+    if (this.control.readActivePromptId() !== promptId) return;
     log("warn", "failing an inline prompt interrupted by a restart", { sessionId: this.sessionId(), promptId });
     try {
       await this.finishPrompt(promptId, { error: "Interrupted: the session restarted while this prompt was running", status: "failed" });
@@ -4127,8 +4130,17 @@ export class CodingAgent extends CodingAgentBase {
   private async hasFiberForPrompt(promptId: string): Promise<boolean> {
     try {
       // Only fibers the SDK will still recover; a terminal one will never finish the prompt.
-      const live = await this.listFibers({ name: "runFiberPrompt", status: ["pending", "running", "interrupted"], limit: 100 });
-      return live.some((fiber) => fiber.metadata?.promptId === promptId);
+      const limit = 100; // the SDK's maximum
+      const live = await this.listFibers({ name: "runFiberPrompt", status: ["pending", "running", "interrupted"], limit });
+      // A full page may hide this prompt's fiber (newest first, no cursor):
+      // can't tell, so leave it alone. A session runs one prompt at a time,
+      // so 100 live prompt fibers means something else is already wrong.
+      if (live.some((fiber) => fiber.metadata?.promptId === promptId)) return true;
+      if (live.length >= limit) {
+        log("warn", "too many live prompt fibers to tell; leaving the active prompt alone", { sessionId: this.sessionId(), promptId, live: live.length });
+        return true;
+      }
+      return false;
     } catch (error) {
       // Can't tell: leave the prompt alone rather than fail a live one (if the
       // ledger stays unreadable, the session stays busy until someone aborts).
@@ -4790,7 +4802,7 @@ export class CodingAgent extends CodingAgentBase {
       target = [last];
       context = "The assistant's previous message was an image it generated.";
     }
-    const { intent, pEdit } = await classifyImageIntent(this.env.AI, content, context);
+    const { intent, pEdit } = await classifyImageIntent(this.env.AI, content, context, { gatewayId: bindingGatewayId(this.piGatewayConfig(), this.env) });
     log("info", "image intent", { sessionId: this.sessionId(), intent, pEdit, newImages: Boolean(images?.length) });
     return intent === "edit" ? target : null;
   }

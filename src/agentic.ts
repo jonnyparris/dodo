@@ -14,6 +14,7 @@ import { createWebFetchTools, type JevAi } from "./browser/web-fetch";
 import { chatMonitorIdName, sendChatReaction, sendChatReply } from "./chat-monitor-agent";
 import { createWorkspaceGit, defaultAuthor, resolveRemoteToken, verifyRemoteBranch } from "./git";
 import { createPullRequest } from "./github-api";
+import { bindingGatewayId } from "./cloudflare-ai";
 import { log } from "./logger";
 import type { McpClient } from "./mcp-client";
 import { normalizePath } from "./paths";
@@ -1734,7 +1735,7 @@ function buildTools(
   // image_check — Clef decision-model questions about images. Lets text-only
   // models check uploads and keeps screenshots out of context for all models.
   if (options?.resolveImage && env.AI) {
-    tools.image_check = createImageCheckTool({ ai: env.AI, resolveImage: options.resolveImage });
+    tools.image_check = createImageCheckTool({ ai: env.AI, resolveImage: options.resolveImage, gatewayId: bindingGatewayId(config, env) });
   }
 
   // Scheduling + human handoff on the session itself (top-level turns only).
@@ -1753,15 +1754,16 @@ function buildTools(
   // CodingAgent.piNativeTools, not here.
 
   // Web fetch tools — read-only browsing via Browser Run quick actions with
-  // Jev-calibrated verdicts. Same gating as the CDP tools minus LOADER
+  // calibrated Clef verdicts. Same gating as the CDP tools minus LOADER
   // (no codemode executor needed — plain binding + AI calls).
   if (env.BROWSER && options?.browserEnabled && options?.isAdminUser) {
     // Cast rationale: pinned workers-types types AI.run only for catalog
     // models it knows (keyof AiModels); the Clef models are newer than the
-    // pinned types. Narrowed to JevAi (Clef speaks the Jev API).
+    // pinned types. Narrowed to JevAi (`run` for Clef, `toMarkdown`).
     const webFetchTools = createWebFetchTools({
       browser: env.BROWSER,
       ai: env.AI as unknown as JevAi,
+      clefGatewayId: bindingGatewayId(config, env),
     });
     Object.assign(tools, webFetchTools);
   }
