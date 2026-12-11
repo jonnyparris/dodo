@@ -115,6 +115,8 @@ export interface PiTurnInput {
   onPhase?: (phase: string) => void;
   /** Each change of the conversation's live state while the turn runs (a full snapshot). For the turn stall guard. */
   onProgress?: (progress: PiTurnProgress) => void;
+  /** How long to wait for pi to settle after an abort before giving up. Default PI_ABORT_GRACE_MS. */
+  abortGraceMs?: number;
 }
 
 export interface PiTurnResult {
@@ -133,6 +135,12 @@ export interface PiTurnResult {
 
 /** pi-durable's default `settings.restartLimit`. Dodo keeps it. */
 export const PI_RESTART_LIMIT = 5;
+
+/**
+ * After an abort (user or turn stall guard), how long run() waits for pi to
+ * settle the submission before it stops waiting and returns unanswered.
+ */
+export const PI_ABORT_GRACE_MS = 30_000;
 
 const SETTINGS: HarnessSettings = {
   retry: { maxRetries: 3 },
@@ -327,7 +335,7 @@ export class PiEngine {
     const onAbort = () => {
       void root.abort(this.ctx).catch(() => {});
     };
-    let settled: Awaited<ReturnType<Submission["wait"]>>;
+    let settled: Awaited<ReturnType<Submission["wait"]>> | undefined;
     try {
       if (!submission) {
         bail();
@@ -354,7 +362,7 @@ export class PiEngine {
       if (input.signal?.aborted) onAbort();
       const waitCtx = input.signal ? withAbortSignal(input.signal, this.ctx) : this.ctx;
       settled = await turn.wait(waitCtx).catch(async (err) => {
-        if (input.signal?.aborted) return turn.wait(this.ctx);
+        if (input.signal?.aborted) return this.waitAfterAbort(turn, input.promptId, input.abortGraceMs ?? PI_ABORT_GRACE_MS);
         throw err;
       });
     } finally {
@@ -368,9 +376,9 @@ export class PiEngine {
     await bridge.finish();
     const acc = bridge.totals;
 
-    if (settled.status !== "done" || settled.type !== "input") {
-      const reason = settled.status === "unanswered" ? settled.reason : settled.status;
-      const detail = settled.status === "unanswered" && settled.detail !== undefined ? JSON.stringify(settled.detail) : "";
+    if (!settled || settled.status !== "done" || settled.type !== "input") {
+      const reason = !settled ? "abort_timeout" : settled.status === "unanswered" ? settled.reason : settled.status;
+      const detail = settled?.status === "unanswered" && settled.detail !== undefined ? JSON.stringify(settled.detail) : "";
       return {
         assistantMessageId: "",
         text: "",
@@ -398,6 +406,33 @@ export class PiEngine {
       recovered,
       status: "done",
     };
+  }
+
+  /**
+   * After an abort, give pi `graceMs` to settle the submission (the abort
+   * cascades through tools, so it normally takes well under a second). If it
+   * doesn't, stop waiting and return undefined: the caller has already
+   * failed or aborted the prompt, so holding run() and the live watch open
+   * for a run that may never end only leaks them. This does not end pi's run:
+   * a model request or tool that ignores the abort keeps it alive, and a
+   * submission made meanwhile queues in pi (see test/pi-default-e2e.test.ts).
+   */
+  private async waitAfterAbort(
+    submission: Submission,
+    promptId: string,
+    graceMs: number,
+  ): Promise<Awaited<ReturnType<Submission["wait"]>> | undefined> {
+    const grace = new AbortController();
+    const timer = setTimeout(() => grace.abort(new Error("abort grace elapsed")), graceMs);
+    try {
+      return await submission.wait(withAbortSignal(grace.signal, this.ctx));
+    } catch (err) {
+      if (!grace.signal.aborted) throw err;
+      this.host.log("warn", "pi: run did not settle after abort", { promptId, submissionId: submission.id, graceMs });
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** Transcript entries with `min <= id <= max`, oldest first. */
