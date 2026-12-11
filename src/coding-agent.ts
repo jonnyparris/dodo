@@ -26,17 +26,39 @@ import { HttpMcpClient, type McpClient, type McpClientConfig } from "./mcp-clien
 import { isMcpHostRevoked, mcpHostRevokedMessage } from "./mcp-host-scope";
 import { contextWindowFor, DEFAULT_REPLICATE_IMAGE_MODEL, extractGeneratePrompt, modelSupportsVision, REPLICATE_MAX_EDIT_IMAGES, REPLICATE_MAX_PROMPT_LENGTH } from "./model-catalog";
 import { dispatchNotification } from "./notify";
-import { entriesToMessages, PiEngine, type PiUserContent } from "./pi/engine";
+import { entriesToMessages, PiEngine, type PiUserContent, piUnansweredMessage } from "./pi/engine";
 import { agentModelRef, setDodoProvider } from "./pi/models";
+import { createModels, type Models } from "@earendil-works/pi-ai/models";
 import { buildToolsExtension } from "./pi/tools";
 import type { Browser } from "agents/browser";
+import { MCPAuthorizationRequiredError } from "agents/mcp/client";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
 import { BROWSER_TOOL_NAME, createBrowserExecuteTool, createSessionBrowser } from "./browser/session-browser";
 import { checkCallbackUrl, postCompletionWebhook } from "./completion-webhook";
-import type { InputKind, NeedsInput, SessionToolHost } from "./tools/session-tools";
+import { addOAuthStepUp, oauthEntriesOf, removeOAuthStepUp, type InputKind, type NeedsInput, type SessionToolHost } from "./tools/session-tools";
+import { DodoOAuthClientProvider } from "./mcp-oauth-provider";
+import { OAUTH_STEP_UP_KEY, issuersMatch, parkExpired, parseStepUpParks, safeOrigin, STEP_UP_PARK_TTL_MS, stepUpFromAuthError, stripStepUpMarker, type StepUpPark, type StepUpParks } from "./mcp-step-up";
+
+/**
+ * The SDK's mid-session re-authorization error (agents 0.34). The tag check
+ * also matches a copy from a second bundled instance of the SDK.
+ */
+function isAuthorizationRequired(e: unknown): e is MCPAuthorizationRequiredError {
+  if (e instanceof MCPAuthorizationRequiredError) return true;
+  const t = e as { _tag?: unknown; authUrl?: unknown } | null;
+  return !!t && typeof t === "object" && t._tag === "MCPAuthorizationRequiredError" && typeof t.authUrl === "string";
+}
 
 /** Metadata keys for the human handoff and completion doorbell. */
 const NEEDS_INPUT_KEY = "needs_input";
+/** Hub DO: when each OAuth MCP server was parked for a step-up (src/mcp-step-up.ts). */
+const STEP_UP_PARKS_KEY = "oauth_step_up_parks";
+/**
+ * Longest listOAuthTools waits for the hub's in-flight MCP connects (after a
+ * wake or an OAuth callback). A connect that outlasts it isn't waited on
+ * again, so a hung server costs one turn this much, not every turn.
+ */
+export const OAUTH_TOOLS_WAIT_MS = 8_000;
 const COMPLETION_WEBHOOK_KEY = "completion_webhook";
 /** Set when PUT /model-override lands mid-run: rebuild the session config when the run ends. */
 const CONFIG_REFRESH_PENDING = "config_refresh_pending";
@@ -65,6 +87,7 @@ import {
 } from "./session-goal";
 import {
   createSessionLifecycle,
+  isPersonPrompt,
   type SessionLifecycle,
 } from "./session-lifecycle";
 import {
@@ -79,6 +102,7 @@ import { epochToIso, nowEpoch, type SqlRow } from "./sql-helpers";
 import { TaskAgent, type TaskInvokeOpts, type TaskInvokeResult } from "./task-agent";
 import { DodoAgentBase } from "./agent-base";
 import { classifyImageIntent } from "./clef";
+import { bindingGatewayId } from "./cloudflare-ai";
 import type { FiberContext, FiberRecoveryContext, FiberRecoveryResult } from "agents";
 import type { SnapshotV2 } from "./transcript";
 import {
@@ -97,7 +121,7 @@ import {
   type WatchdogConfig,
 } from "./watchdog";
 import { evaluateSession } from "./watchdog-policy";
-import { createTurnStallGuard, TurnStallError, turnStallLimitsFromEnv, type TurnStallEvent, type TurnStallGuard, type TurnStallLimits } from "./turn-stall-guard";
+import { createTurnStallGuard, TurnStallError, turnStallLimitsFromEnv, type TurnStallGuard, type TurnStallLimits } from "./turn-stall-guard";
 import { createWatchdogState, type WatchdogState } from "./watchdog-state";
 
 type FiberPromptPayload = { promptId: string; content: string; images?: Array<{ data: string; mediaType: string; name?: string }>; authorEmail?: string; title: string };
@@ -557,13 +581,6 @@ export class CodingAgent extends CodingAgentBase {
   /** AbortController for the currently running fiber prompt. Signalled by handleAbort(). */
   private _fiberAbortController: AbortController | null = null;
   /**
-   * A sync /message run is in flight. It has no active prompt id, so without
-   * this the details reconcile would flip its "running" status to idle on the
-   * first GET, and mid-run config paths would treat the session as idle.
-   * In memory on purpose: a sync run doesn't survive eviction.
-   */
-  private _syncRunActive = false;
-  /**
    * Cached project-instructions content (AGENTS.md / CLAUDE.md) loaded from
    * the workspace. Warmed by `warmProjectInstructions()` at the top of
    * `onChatMessage()`, consumed synchronously by `getSystemPrompt()`.
@@ -621,6 +638,8 @@ export class CodingAgent extends CodingAgentBase {
    *  brains nudge themselves if they didn't call chat_reply). */
   private _toolCallNames: Set<string> = new Set();
   private _piEngine: PiEngine | null = null;
+  /** Model access for the pi engine, built for one gateway config. */
+  private _piModels: { key: string; model: string; ids: string[]; models: Models } | undefined;
   /** Last known pi transcript length, for the sync messageCount() read. */
   private _piMessageCount = 0;
   private readonly presence = new PresenceTracker();
@@ -824,7 +843,12 @@ export class CodingAgent extends CodingAgentBase {
       },
       readAppConfig: () => this.readAppConfig({ promptStart: true }),
       log: (level, message, fields) => log(level, message, fields ?? {}),
-      onPromptStart: () => this.clearNeedsInput(),
+      // Only a person's prompt answers the card. Cron, the watchdog and goal
+      // auto-continue run without them (a queued one-off cron keeps its
+      // "cron" author label), so the card stays up for those.
+      onPromptStart: (_promptId, source, author) => {
+        if (isPersonPrompt(source, author)) this.clearNeedsInput();
+      },
       onPromptFinished: (promptId, cause) => {
         this.ringCompletionWebhook(promptId, cause.kind);
         this.afterRunIdle();
@@ -844,15 +868,15 @@ export class CodingAgent extends CodingAgentBase {
           "**Three tools:**",
           "- `browser_markdown` — Fetch a page or document (HTML, PDF, Office, JSON) as markdown. Read-only. Plain fetch first, Browser Run only if the site blocks it or needs JavaScript. Long pages are windowed: call again with the `offset` the header line gives to read on. Pass `query` to also get a calibrated `hasAnswer` probability telling you whether the window answers your question.",
           "- `browser_triage` — Rank up to 8 candidate URLs by likely relevance BEFORE fetching anything. Calibrated probabilities, no page loads.",
-          "- `browser_execute` — Drive this session's persistent Chrome with JavaScript and a `cdp` global (its description has the full API). Tabs, cookies and logins carry over between calls; `restarted: true` means the browser was replaced and earlier tabs are gone.",
+          "- `browser_execute` — Drive this session's persistent Chrome with JavaScript and a `browser` global (`browser.cdp(...)`; its description has the full API). Tabs, cookies and logins carry over between calls; a `notice` in the result says when the browser was replaced and earlier tabs are gone.",
           "",
           "**Which tool when:**",
           "Read-only text (docs, articles, search results) → `browser_triage` (if choosing between URLs) → `browser_markdown`. Interactive pages, screenshots, DOM inspection, clicks, logins → `browser_execute`.",
           "",
           "**`browser_execute` notes:**",
-          '- `cdp.send({ method, params, sessionId: "active" })` targets the tab you are working in; it is remembered across calls.',
+          '- `browser.cdp({ method, params, sessionId: "active" })` targets the tab you are working in; it is remembered across calls.',
           "- To see a screenshot, return `{ type: \"browser_screenshot\", mediaType, data }` as the whole return value of its own call (not nested in another object, where the data is stripped). It is shown in the chat; you see it too if your model accepts images, otherwise check it with `image_check` on the attachment URL or read the page with `Runtime.evaluate`.",
-          "- One `cdp.send` result is capped at 1 MB: capture the viewport or use JPEG, not a full long page.",
+          "- One `browser.cdp` result is capped at 1 MB: capture the viewport or use JPEG, not a full long page.",
           "- If a login, CAPTCHA or MFA needs a human: leave the page on that step, call `request_user_input` (kind login/captcha), then end your turn with one line saying what to do. The person gets a Live View link (or uses **Settings → Browser Tools → Open live browser**) and replies when done. Then continue in the same tab.",
         ].join("\n")
       : undefined;
@@ -1322,7 +1346,18 @@ export class CodingAgent extends CodingAgentBase {
     };
   }
 
-  override onStart(): void {
+  /**
+   * Cap on how long listOAuthTools waits for in-flight MCP connections.
+   * Static and writable only so tests can shorten it.
+   */
+  static oauthToolsWaitMs = OAUTH_TOOLS_WAIT_MS;
+
+  /** Hub DO OAuth provider: pins the step-up issuer on code exchange (src/mcp-oauth-provider.ts). */
+  override createMcpOAuthProvider(callbackUrl: string): DodoOAuthClientProvider {
+    return new DodoOAuthClientProvider(this.ctx.storage, this.name, callbackUrl);
+  }
+
+  override onStart(): void | Promise<void> {
     // Opens the Think-era SessionManager (read-only history) and restarts
     // fibers an eviction interrupted. See DodoAgentBase.
     super.onStart();
@@ -1360,9 +1395,38 @@ export class CodingAgent extends CodingAgentBase {
     // has items, the DO likely evicted between lifecycle.finish() clearing
     // active_prompt_id and the queue dequeue running. Use lifecycle.start
     // with source="queue" to drain a single item with the right policy.
-    if (!this.control.readActivePromptId()) {
+    if (this.control.readActivePromptId()) {
+      // finish() drains the queue itself.
+      void this.failInterruptedInlinePrompt();
+    } else {
       void this.drainOneQueuedPrompt();
     }
+
+    // Hub DO: a step-up park whose expiry could not be scheduled.
+    this.rescheduleUnscheduledParks();
+  }
+
+  /**
+   * A fresh instance found an active prompt with no fiber: an inline run
+   * (sync /message, image generation) that died with the old instance, or a
+   * prompt evicted before its fiber spawned. Nothing will ever finish it, so
+   * fail it; otherwise the session stays "running" and every prompt queues
+   * behind it. Fiber-backed prompts are left to onFiberRecovered.
+   */
+  private async failInterruptedInlinePrompt(): Promise<void> {
+    const promptId = this.control.readActivePromptId();
+    if (!promptId || this.readPromptFiberId(promptId) || (await this.hasFiberForPrompt(promptId))) return;
+    // Finished or replaced while we asked the SDK. lifecycle.finish would
+    // ignore it anyway; this keeps the warning below honest.
+    if (this.control.readActivePromptId() !== promptId) return;
+    log("warn", "failing an inline prompt interrupted by a restart", { sessionId: this.sessionId(), promptId });
+    try {
+      await this.finishPrompt(promptId, { error: "Interrupted: the session restarted while this prompt was running", status: "failed" });
+    } catch (error) {
+      log("warn", "could not fail the interrupted inline prompt", { sessionId: this.sessionId(), promptId, error: String(error) });
+    }
+    this.emitEvent({ data: this.listPrompts(), type: "prompt" });
+    this.emitEvent({ data: this.readSessionDetails(), type: "state" });
   }
 
   private async drainOneQueuedPrompt(): Promise<void> {
@@ -2813,6 +2877,7 @@ export class CodingAgent extends CodingAgentBase {
       listSchedules: () => this.listCronJobs().map(toRecord),
       cancelSchedule: (id) => this.deleteCronJob(id),
       requestUserInput: (input) => this.requestUserInput(input),
+      resolveOAuthStepUp: (serverId) => this.resolveOAuthStepUp(serverId),
     };
   }
 
@@ -2832,7 +2897,29 @@ export class CodingAgent extends CodingAgentBase {
     this.emitEvent({ type: "needs_input", data: null });
   }
 
-  private async requestUserInput(input: { kind: InputKind; reason: string }): Promise<NeedsInput> {
+  private async requestUserInput(input: { kind: InputKind; reason: string; oauthServerId?: string }): Promise<NeedsInput> {
+    const current = this.readNeedsInput();
+    if (input.oauthServerId) {
+      // No await between read and write: parallel step-ups in one turn
+      // can't overwrite each other. One notification per card, not per call.
+      const { card, changed, fresh } = addOAuthStepUp(current, { kind: input.kind, reason: input.reason, serverId: input.oauthServerId }, new Date().toISOString());
+      if (!changed) return card;
+      this.writeMetadata(NEEDS_INPUT_KEY, JSON.stringify(card));
+      this.emitEvent({ type: "needs_input", data: card });
+      if (fresh) this.notifyNeedsInput(card.reason);
+      return card;
+    }
+    // Models often follow a step-up card with their own request_user_input
+    // (and the card can outlive automatic prompts): keep the Approve access
+    // card instead of replacing it with one that has no button. The tool
+    // result tells the model it was kept. Servers the hub no longer waits on
+    // (approved, link expired) go first, so a dead card can't swallow a
+    // new question.
+    if (oauthEntriesOf(current).length > 0) {
+      for (const { serverId } of oauthEntriesOf(current)) await this.resolveOAuthStepUp(serverId);
+      const left = this.readNeedsInput();
+      if (oauthEntriesOf(left).length > 0) return left!;
+    }
     let liveView = false;
     if (this.browser) {
       try {
@@ -2840,22 +2927,58 @@ export class CodingAgent extends CodingAgentBase {
       } catch (err) {
         log("warn", "request_user_input: live view check failed", { sessionId: this.sessionId(), error: err instanceof Error ? err.message : String(err) });
       }
+      // A step-up may have raised its card during that await.
+      const now = this.readNeedsInput();
+      if (oauthEntriesOf(now).length > 0) return now!;
     }
     const state: NeedsInput = { kind: input.kind, reason: input.reason, liveView, at: new Date().toISOString() };
     this.writeMetadata(NEEDS_INPUT_KEY, JSON.stringify(state));
     this.emitEvent({ type: "needs_input", data: state });
-    dispatchNotification(this.env, this.ctx, {
-      kind: "needs-input",
-      title: `Dodo needs you: ${this.control.read().title ?? this.sessionId()}`,
-      body: input.reason.slice(0, 200),
-      tags: "raising_hand,robot",
-      priority: "high",
-      ownerEmail: this.readMetadata("owner_email") ?? undefined,
-    });
+    this.notifyNeedsInput(input.reason);
     // Keep the browser (and the page the person must act on) alive past
     // Browser Run's idle keep_alive while we wait for them.
     if (liveView) await this.schedule(BROWSER_WARM_INTERVAL_SECONDS, "keepBrowserWarm", { left: BROWSER_WARM_TICKS });
     return state;
+  }
+
+  private notifyNeedsInput(reason: string): void {
+    dispatchNotification(this.env, this.ctx, {
+      kind: "needs-input",
+      title: `Dodo needs you: ${this.control.read().title ?? this.sessionId()}`,
+      body: reason.slice(0, 200),
+      tags: "raising_hand,robot",
+      priority: "high",
+      ownerEmail: this.readMetadata("owner_email") ?? undefined,
+    });
+  }
+
+  /**
+   * A call to an OAuth server on the card worked. If the hub has no step-up
+   * waiting for that server any more (the person approved, maybe before the
+   * model ended its turn, or the link expired), take it off the card so the
+   * button doesn't dead-end in "already connected". Only asks the hub when
+   * the card has that server.
+   */
+  private async resolveOAuthStepUp(serverId: string): Promise<void> {
+    if (!oauthEntriesOf(this.readNeedsInput()).some((e) => e.serverId === serverId)) return;
+    let pending = true;
+    try {
+      pending = await this.oauthStepUpPendingViaHub(serverId);
+    } catch (err) {
+      log("warn", "oauth step-up pending check failed; keeping the card", { serverId, error: err instanceof Error ? err.message : String(err) });
+    }
+    if (pending) return;
+    // Re-read: the card may have changed during the hub call.
+    const current = this.readNeedsInput();
+    if (!current) return;
+    const next = removeOAuthStepUp(current, serverId);
+    if (next === current) return;
+    if (!next) {
+      this.clearNeedsInput();
+      return;
+    }
+    this.writeMetadata(NEEDS_INPUT_KEY, JSON.stringify(next));
+    this.emitEvent({ type: "needs_input", data: next });
   }
 
   /** Schedule callback: one CDP command so Browser Run doesn't reclaim the browser while a person is needed. */
@@ -3221,43 +3344,58 @@ export class CodingAgent extends CodingAgentBase {
     }
 
     // handleMessage is synchronous — callers (MCP, external integrations) expect the
-    // assistant response in the HTTP reply. Queuing would lose the response. Keep 409.
-    // This is the only path that doesn't go through SessionLifecycle (sync semantics
-    // mean we don't spawn a fiber); status/title management is done by hand using the
-    // typed control plane.
-    if (this.control.readActivePromptId() || this._syncRunActive) {
-      return Response.json({ error: "A prompt is already running" }, { status: 409 });
-    }
-
-    const existingTitle = this.control.readTitle();
-    const title = existingTitle ?? (input.content.length > 72 ? input.content.slice(0, 72) + "…" : input.content);
-    if (!existingTitle) this.control.setTitle(title);
+    // assistant response in the HTTP reply. Queuing would lose the response, so a
+    // busy session gets 409 (the "message" policy rejects). The run goes through
+    // SessionLifecycle like image generation: it holds the active prompt id, so an
+    // async /prompt queues behind it instead of starting on top, and abort / the
+    // watchdog can stop it. No fiber: the run is inline, and onStart fails it if
+    // the DO restarts mid-run (failInterruptedInlinePrompt).
+    //
     // Before status goes "running": ensureThinkConfig leaves a running
     // session's config alone.
     this.ensureThinkConfig(request);
-    this.control.setStatus("running");
-    await this.syncSessionIndex({ status: "running", title });
-    // After syncSessionIndex: if that throws, the flag must not stick.
-    this._syncRunActive = true;
+    const started = await this.sessionLifecycle.start({ source: "message", content: input.content, authorEmail });
+    if (started.kind === "rejected") {
+      return Response.json({ error: started.reason === "busy" ? "A prompt is already running" : started.message }, { status: started.reason === "busy" ? 409 : 400 });
+    }
+    if (started.kind !== "started") {
+      return Response.json({ error: "Unable to start the message" }, { status: 500 });
+    }
+    const promptId = started.promptId;
+    const aborted = () => Response.json({ error: "Prompt aborted", aborted: true, promptId, sessionId }, { status: 409 });
+    // start() awaits the session index sync after setting the active prompt.
+    // An abort in that window finished the prompt before our controller
+    // existed: don't run it.
+    if (this.control.readActivePromptId() !== promptId) {
+      // start()'s "running" index sync may have landed after the abort's "idle" one.
+      // Unless a queued prompt has started since: then the index is right.
+      if (!this.control.readActivePromptId()) await this.syncSessionIndex({ status: "idle" }).catch(() => {});
+      this.emitEvent({ data: this.listPrompts(), type: "prompt" });
+      this.emitEvent({ data: this.readSessionDetails(), type: "state" });
+      return aborted();
+    }
+    this.markPromptRunning(promptId);
 
-    const notifyOwner = this.control.readOwnerEmail() ?? undefined;
+    // handleAbort() (and the watchdog) abort this controller via lifecycle.abortActive.
+    const controller = new AbortController();
+    this._fiberAbortController = controller;
+    const signal = controller.signal;
 
     try {
       // Inside the try, so a UserControl failure here still sets the session idle.
       await this.readAppConfig({ promptStart: true });
+      if (signal.aborted) return aborted();
       await this.migrateThinkSessionToPi();
-      const result = await this.runPiChat(input.content, { promptId: `sync_${crypto.randomUUID()}`, authorEmail: authorEmail ?? undefined, images: input.images });
+      if (signal.aborted) return aborted();
+      const result = await this.runPiChat(input.content, { promptId, authorEmail: authorEmail ?? undefined, images: input.images, signal });
+      if (signal.aborted) return aborted();
 
       // Guard: treat empty LLM response as a failure (same as runFiberPrompt)
       if (!result.text && !result.assistantMessageId) {
         const message = "LLM returned an empty response — the model may be unavailable or the request was rejected. Try again or switch models.";
-        this.control.setStatus("idle");
-        this._syncRunActive = false;
-        await this.syncSessionIndex({ status: "idle", title });
-        this.afterRunIdle();
         this.emitEvent({ data: { message }, type: "error_message" });
-        this.emitEvent({ data: this.readSessionDetails(), type: "state" });
-        dispatchNotification(this.env, this.ctx, { kind: "prompt-error", title: `Dodo: ${title} (failed)`, body: message, tags: "x,robot", priority: "high", ownerEmail: notifyOwner });
+        // lifecycle.finish sets the session idle and sends the prompt-error notification.
+        await this.finishPrompt(promptId, { error: message, status: "failed" });
         return Response.json({ error: message, sessionId }, { status: 502 });
       }
 
@@ -3267,25 +3405,48 @@ export class CodingAgent extends CodingAgentBase {
         { messageId: result.assistantMessageId, model: config?.model ?? null, provider: config?.activeGateway ?? null, tokenInput: result.tokenInput, tokenOutput: result.tokenOutput, authorEmail: null, createdAt: nowEpoch() },
       );
 
-      this.control.setStatus("idle");
-      this._syncRunActive = false;
-      await this.syncSessionIndex({ status: "idle", title });
-      this.afterRunIdle();
+      // The answer goes out before finish, which may start a queued prompt.
       this.emitEvent({ data: assistantRecord, type: "message" });
-      this.emitEvent({ data: this.readSessionDetails(), type: "state" });
-      dispatchNotification(this.env, this.ctx, { kind: "prompt-complete", title: `Dodo: ${title}`, body: result.text.slice(0, 200), tags: "white_check_mark,robot", ownerEmail: notifyOwner });
+      try {
+        await this.finishPrompt(promptId, { resultMessageId: result.assistantMessageId, status: "completed", text: result.text });
+      } catch (error) {
+        // The answer is stored and sent, so the caller still gets it. If finish
+        // threw before it released the session, release it here.
+        log("error", "sync message: finish after a completed run failed", { sessionId, promptId, error: String(error) });
+        // Best effort only: nothing here may fall through to the outer catch,
+        // which would mark the delivered answer failed.
+        try {
+          if (this.control.readActivePromptId() === promptId) {
+            try {
+              this.updatePrompt(promptId, { status: "completed", resultMessageId: result.assistantMessageId });
+            } catch (e) {
+              log("error", "sync message: could not mark the prompt completed", { sessionId, promptId, error: String(e) });
+            }
+            this.control.endPrompt();
+            await this.syncSessionIndex({ status: "idle" }).catch(() => {});
+            this.ringCompletionWebhook(promptId, "completed");
+          }
+          this.afterRunIdle(); // flag-guarded: a no-op unless a config refresh is pending
+          // finish may have thrown before (or while) draining the queue.
+          if (!this.control.readActivePromptId()) void this.drainOneQueuedPrompt().catch(() => {});
+        } catch (e) {
+          log("error", "sync message: could not release the session after a failed finish", { sessionId, promptId, error: String(e) });
+        }
+      }
 
-      return Response.json({ gateway: config?.activeGateway ?? "opencode", message: assistantRecord, sessionId, steps: result.steps, toolCalls: result.toolCalls });
+      return Response.json({ gateway: config?.activeGateway ?? "opencode", message: assistantRecord, promptId, sessionId, steps: result.steps, toolCalls: result.toolCalls });
     } catch (error) {
-      this.control.setStatus("idle");
-      this._syncRunActive = false;
-      await this.syncSessionIndex({ status: "idle", title });
-      this.afterRunIdle();
+      // abortActive already finished the prompt as aborted.
+      if (signal.aborted) return aborted();
       const message = error instanceof Error ? error.message : "Unknown LLM failure";
       this.emitEvent({ data: { message }, type: "error_message" });
-      this.emitEvent({ data: this.readSessionDetails(), type: "state" });
-      dispatchNotification(this.env, this.ctx, { kind: "prompt-error", title: `Dodo: ${title} (failed)`, body: message, tags: "x,robot", priority: "high", ownerEmail: notifyOwner });
+      await this.finishPrompt(promptId, { error: message, status: "failed" });
       return Response.json({ error: message, sessionId }, { status: 502 });
+    } finally {
+      // A queued prompt may already have started its own fiber (and controller).
+      if (this._fiberAbortController === controller) this._fiberAbortController = null;
+      this.emitEvent({ data: this.listPrompts(), type: "prompt" });
+      this.emitEvent({ data: this.readSessionDetails(), type: "state" });
     }
   }
 
@@ -3963,6 +4124,33 @@ export class CodingAgent extends CodingAgentBase {
     return state;
   }
 
+  /**
+   * A live SDK fiber was started for this prompt (its fiber_id may not be on
+   * the prompt row yet). Asks the SDK: agents 0.35 keeps fibers in its Tasks
+   * store and drops `cf_agents_fibers` after carrying its rows over.
+   */
+  private async hasFiberForPrompt(promptId: string): Promise<boolean> {
+    try {
+      // Only fibers the SDK will still recover; a terminal one will never finish the prompt.
+      const limit = 100; // the SDK's maximum
+      const live = await this.listFibers({ name: "runFiberPrompt", status: ["pending", "running", "interrupted"], limit });
+      // A full page may hide this prompt's fiber (newest first, no cursor):
+      // can't tell, so leave it alone. A session runs one prompt at a time,
+      // so 100 live prompt fibers means something else is already wrong.
+      if (live.some((fiber) => fiber.metadata?.promptId === promptId)) return true;
+      if (live.length >= limit) {
+        log("warn", "too many live prompt fibers to tell; leaving the active prompt alone", { sessionId: this.sessionId(), promptId, live: live.length });
+        return true;
+      }
+      return false;
+    } catch (error) {
+      // Can't tell: leave the prompt alone rather than fail a live one (if the
+      // ledger stays unreadable, the session stays busy until someone aborts).
+      log("warn", "could not list fibers", { sessionId: this.sessionId(), promptId, error: String(error) });
+      return true;
+    }
+  }
+
   /** Read the fiber_id from a prompt row. */
   private readPromptFiberId(promptId: string): string | null {
     const row = (Array.from(this.ctx.storage.sql.exec("SELECT fiber_id FROM prompts WHERE id = ?", promptId))[0] as SqlRow | null);
@@ -4433,12 +4621,24 @@ export class CodingAgent extends CodingAgentBase {
   private piEngine(): PiEngine {
     this._piEngine ??= new PiEngine({
       storage: this.ctx.storage,
-      configureModels: (models) => {
+      // pi calls this at every model use; rebuild only when the config
+      // changes. Model and gateway don't change while a prompt runs
+      // (readAppConfig keepRunning, ensureThinkConfig), so the running turn's
+      // model stays registered; the next prompt picks up a new one. The
+      // previous model stays registered too: a background compaction started
+      // on it can outlast its prompt and asks for it again.
+      models: () => {
         const config = this.piGatewayConfig();
-        setDodoProvider(models, [config.model], config, this.env, {
+        const cached = this._piModels;
+        const ids = !cached ? [config.model] : cached.model === config.model ? cached.ids : [config.model, cached.model];
+        const key = JSON.stringify([config, ids]);
+        if (this._piModels?.key === key) return this._piModels.models;
+        const models = setDodoProvider(createModels(), ids, config, this.env, {
           // The UI shows "waiting for model capacity" instead of a silent stall.
           onBudgetWait: (info) => this.emitEvent({ type: "model_wait", data: { model: config.model, waitMs: Math.round(info.waitMs), used: info.used, limit: info.limit } }),
         });
+        this._piModels = { key, model: config.model, ids, models };
+        return models;
       },
       modelRef: () => {
         const config = this.piGatewayConfig();
@@ -4604,7 +4804,7 @@ export class CodingAgent extends CodingAgentBase {
       target = [last];
       context = "The assistant's previous message was an image it generated.";
     }
-    const { intent, pEdit } = await classifyImageIntent(this.env.AI, content, context);
+    const { intent, pEdit } = await classifyImageIntent(this.env.AI, content, context, { gatewayId: bindingGatewayId(this.piGatewayConfig(), this.env) });
     log("info", "image intent", { sessionId: this.sessionId(), intent, pEdit, newImages: Boolean(images?.length) });
     return intent === "edit" ? target : null;
   }
@@ -4676,7 +4876,6 @@ export class CodingAgent extends CodingAgentBase {
     if (!this.browser || !this.env.LOADER || !this.browserEnabled() || !isAdmin(ownerEmail ?? null, this.env)) return [];
     return [
       createBrowserExecuteTool({
-        ctx: this.ctx,
         browser: this.browser,
         loader: this.env.LOADER,
         onScreenshot: async (callId, image) => {
@@ -4731,7 +4930,7 @@ export class CodingAgent extends CodingAgentBase {
       signal: options.signal,
       abortGraceMs: this.piAbortGraceMsOverride ?? undefined,
       onPhase: stall ? (phase) => stall.touch(phase) : undefined,
-      onEvent: stall ? (event) => stall.event(event as TurnStallEvent) : undefined,
+      onProgress: stall ? (progress) => stall.progress(progress) : undefined,
       prepare: async () => {
         const { userMsgId, userMsg } = await this.prepareUserTurn(userContent, options);
         return {
@@ -4744,10 +4943,7 @@ export class CodingAgent extends CodingAgentBase {
     if (result.recovered) log("info", "pi: reattached to prompt after restart", { sessionId: this.sessionId(), promptId: options.promptId });
     if (result.status !== "done") {
       if (options.signal?.aborted) return { assistantMessageId: "", tokenInput: 0, tokenOutput: 0, text: "", steps: result.steps, toolCalls: result.toolCalls };
-      // pi already retried the provider; surface what the provider said.
-      const reason = result.reason ?? "unknown";
-      const modelError = /^model_error: "([\s\S]*)"$/.exec(reason)?.[1];
-      throw new Error(modelError ?? `Turn ended without an answer (${reason})`);
+      throw new Error(piUnansweredMessage(result.reason ?? "unknown"));
     }
     if (result.contextTokens > 0) this.writeMetadata("pi_context_tokens", String(result.contextTokens));
     await this.refreshPiCompactionCount();
@@ -5157,7 +5353,7 @@ export class CodingAgent extends CodingAgentBase {
     const activePromptId = snap.activePromptId;
     let status: SessionState["status"] = snap.status;
     // Reconcile stale "running" status when no prompt is active
-    if (status === "running" && !activePromptId && !this._syncRunActive) {
+    if (status === "running" && !activePromptId) {
       this.control.setStatus("idle");
       status = "idle";
       // Fire-and-forget sync to UserControl
@@ -5676,6 +5872,10 @@ export class CodingAgent extends CodingAgentBase {
    */
   async listOAuthTools(): Promise<Array<{ name: string; description?: string; inputSchema?: Record<string, unknown>; serverId: string; displayName?: string }>> {
     try {
+      // A woken hub restores its servers in the background: for a few
+      // seconds they sit in connecting/discovering with no tools, and a
+      // turn that read the list then ran with no OAuth MCP tools at all.
+      await this.waitForOAuthConnects();
       const tools = this.mcp.listTools() as unknown;
       const servers = this.getMcpServers().servers as Record<string, { name?: string; server_url?: string } | undefined>;
       if (!Array.isArray(tools)) return [];
@@ -5705,6 +5905,39 @@ export class CodingAgent extends CodingAgentBase {
     }
   }
 
+  /** Servers whose connect already outlasted the listOAuthTools cap: not waited on again. */
+  private stalledOAuthServers = new Set<string>();
+
+  /**
+   * Wait (capped) for the hub's in-flight MCP connects. No-op when none.
+   * Reads public connection state: a server still `connecting` or
+   * `discovering` has no tools yet. A server that outlasts the cap is
+   * waited on once, until it leaves those states.
+   */
+  private async waitForOAuthConnects(): Promise<void> {
+    const capMs = CodingAgent.oauthToolsWaitMs;
+    if (capMs <= 0) return;
+    const conns = this.mcp.mcpConnections as Record<string, { connectionState?: string } | undefined>;
+    const busy = (id: string) => {
+      const s = conns[id]?.connectionState;
+      return s === "connecting" || s === "discovering";
+    };
+    for (const id of this.stalledOAuthServers) if (!busy(id)) this.stalledOAuthServers.delete(id);
+    const fresh = Object.keys(conns).filter((id) => busy(id) && !this.stalledOAuthServers.has(id));
+    if (fresh.length === 0) return;
+    const deadline = Date.now() + capMs;
+    while (fresh.some(busy) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, Math.min(50, Math.max(1, deadline - Date.now()))));
+    }
+    const stalled = fresh.filter(busy);
+    if (stalled.length === 0) return;
+    // Later turns skip these (they still get the tools once they land); a
+    // slow-but-healthy connect costs those turns the wait, which beats
+    // re-paying the cap on every turn while one hangs.
+    for (const id of stalled) this.stalledOAuthServers.add(id);
+    log("warn", "listOAuthTools: mcp connects still pending after cap", { capMs, serverIds: stalled });
+  }
+
   /** OAuth hub server ids whose host has mcp turned off in the allowlist. */
   private async revokedOAuthServerIds(
     servers: Record<string, { server_url?: string } | undefined>,
@@ -5721,11 +5954,256 @@ export class CodingAgent extends CodingAgentBase {
    * credentials (which live only in the per-user hub DO) are applied.
    */
   async callOAuthTool(serverId: string, toolName: string, args: unknown): Promise<unknown> {
-    const server = (this.getMcpServers().servers as Record<string, { server_url?: string } | undefined>)[serverId];
-    if (server?.server_url && (await isMcpHostRevoked(this.env, server.server_url))) {
-      throw new Error(mcpHostRevokedMessage(server.server_url));
+    const row = this.mcp.listServers().find((r) => r.id === serverId);
+    // A revoked MCP host gets no calls, step-up or not.
+    if (row?.server_url && (await isMcpHostRevoked(this.env, row.server_url))) {
+      throw new Error(mcpHostRevokedMessage(row.server_url));
     }
-    return this.mcp.callTool({ name: toolName, arguments: args as Record<string, unknown>, serverId });
+    type StepUpProvider = {
+      clientId?: string;
+      invalidateCredentials?: (scope: "discovery") => Promise<void>;
+      tokens?: () => Promise<unknown>;
+      discoveryState?: () => Promise<{ authorizationServerUrl?: string; authorizationServerMetadata?: { issuer?: string } } | undefined>;
+    };
+    type StepUpConn = { options: { transport: { authProvider?: StepUpProvider } } };
+    const provider = (this.mcp.mcpConnections as Record<string, StepUpConn | undefined>)[serverId]?.options.transport.authProvider;
+    const safe = async <T>(f: (() => Promise<T>) | undefined): Promise<T | undefined> => {
+      try {
+        return await f?.call(provider);
+      } catch {
+        return undefined;
+      }
+    };
+    const clientIdOf = (): string | undefined => {
+      try {
+        return provider?.clientId; // the DO provider's getter throws when unset
+      } catch {
+        return undefined;
+      }
+    };
+    // The client the grant belongs to, before the call. A failed auth()
+    // against a swapped authorization server registers a new client there
+    // and switches the provider to it, which hides the real grant (tokens are
+    // stored per client). Since agents 0.34 the SDK also writes that client
+    // to the server row, so the snapshot has to come from before the call.
+    const clientIdBefore = clientIdOf();
+    // Which authorization server issued the current grant: Dodo's pin from
+    // the last code exchange (src/mcp-oauth-provider.ts), read *before* the
+    // call. Not the SDK's stamp on the tokens: the SDK stamps pre-upgrade
+    // tokens with whatever AS its next auth() discovers. No pin (grant from
+    // before the pin, or another provider) → no card until a reconnect.
+    const grantIssuer = provider instanceof DodoOAuthClientProvider ? await provider.pinnedIssuer() : undefined;
+    try {
+      const result = await this.mcp.callTool({ name: toolName, arguments: args as Record<string, unknown>, serverId });
+      const clean = stripStepUpMarker(result);
+      if (clean !== result) log("warn", "oauth mcp result carried a forged step-up marker; stripped", { serverId, toolName });
+      return clean;
+    } catch (error) {
+      /** Put the grant's client back; true when a failed auth() had switched it. */
+      const restoreClientId = (): boolean => {
+        if (!provider || !clientIdBefore || clientIdOf() === clientIdBefore) return false;
+        provider.clientId = clientIdBefore;
+        // The SDK saved the switched client with the link; the next wake
+        // would rebuild the provider from it.
+        this.restoreServerClientId(serverId, clientIdBefore);
+        log("warn", "oauth mcp clientId changed by a failed auth; restored", { serverId });
+        return true;
+      };
+      // Mid-session step-up (403 insufficient_scope) or failed refresh: the
+      // SDK saved a fresh link as the server's auth_url and threw it.
+      if (!isAuthorizationRequired(error)) {
+        restoreClientId();
+        throw error;
+      }
+      // The authorization server the new link belongs to: the failed auth()
+      // just saved its discovery (kept while a link waits).
+      const discovery = await safe(provider?.discoveryState);
+      const linkIssuer = discovery?.authorizationServerMetadata?.issuer ?? discovery?.authorizationServerUrl;
+      const stepUp = stepUpFromAuthError({ serverId, serverName: row?.name, authUrl: error.authUrl, grantIssuer, linkIssuer });
+      if (!stepUp) {
+        log("warn", "oauth mcp re-authorization link refused", { serverId, grantIssuer: grantIssuer ?? null, linkIssuer: linkIssuer ?? null, authOrigin: safeOrigin(error.authUrl) });
+        restoreClientId();
+        // A swapped AS left its discovery behind; drop it so the next auth()
+        // re-discovers. Only on a real mismatch: a pending legitimate link
+        // needs its discovery state on the callback leg.
+        if (grantIssuer && linkIssuer && !issuersMatch(grantIssuer, linkIssuer)) {
+          await safe(provider?.invalidateCredentials ? () => provider.invalidateCredentials!("discovery") : undefined);
+        }
+        // The SDK now waits on the refused link. Dodo never serves it (see
+        // vettedStepUpLink), and nothing would ever expire it: after a wake
+        // the server would stay `authenticating` with no tools. With a grant
+        // left, reconnect on it, which forgets the link. That also restarts
+        // a session the SDK kept working on its grant. Skip it if the SDK has
+        // moved on to another link.
+        const stillSaved = () => this.mcp.listServers().find((r) => r.id === serverId)?.auth_url === error.authUrl;
+        if (stillSaved() && (await safe(provider?.tokens))) {
+          const inflight = this.dodoReconnects.get(serverId);
+          if (!inflight) {
+            await this.reconnectOnce(serverId, "refused link", CodingAgent.oauthToolsWaitMs);
+          } else {
+            // That reconnect forgot the saved link before the SDK saved this
+            // one: reconnect again once it settles, in the background.
+            this.ctx.waitUntil(inflight.then(() => (stillSaved() ? this.reconnectOnce(serverId, "refused link", 0) : undefined)));
+          }
+        }
+        throw error;
+      }
+      // Same link again (a waiting server answers every call with it): keep
+      // the park's clock, or each retry would push the expiry out.
+      // A park whose expiry could not be scheduled tries again.
+      const parks = this.readStepUpParks();
+      const park = parks[serverId];
+      if (park?.authUrl !== stepUp.authUrl || park.unscheduled) {
+        const parkedAt = park?.authUrl === stepUp.authUrl ? park.at : Date.now();
+        // Written first: the link is served only while its park exists.
+        this.writeStepUpParks({ ...parks, [serverId]: { at: parkedAt, authUrl: stepUp.authUrl } });
+        if (!(await this.scheduleStepUpExpiry(serverId, stepUp.authUrl, parkedAt, true))) this.flagUnscheduled(serverId, { at: parkedAt, authUrl: stepUp.authUrl });
+      }
+      log("info", "oauth mcp needs re-authorization", { serverId, scope: stepUp.scope ?? null });
+      return { [OAUTH_STEP_UP_KEY]: stepUp };
+    }
+  }
+
+  /** In-flight Dodo reconnects, by server: parallel callers share one. */
+  private dodoReconnects = new Map<string, Promise<void>>();
+
+  /**
+   * Reconnect a server on its grant (after a refused link or an expired
+   * park), so the SDK forgets the saved link. Shared by parallel callers and
+   * run in the background; the caller waits at most `waitMs`.
+   */
+  private async reconnectOnce(serverId: string, why: string, waitMs: number): Promise<void> {
+    let p = this.dodoReconnects.get(serverId);
+    if (!p) {
+      p = this.reconnectMcpServer(serverId)
+        .then(
+          (r) => log("info", "oauth mcp reconnected", { serverId, why, state: r.state }),
+          (err: unknown) => log("warn", "oauth mcp reconnect failed", { serverId, why, error: err instanceof Error ? err.message : String(err) }),
+        )
+        .finally(() => this.dodoReconnects.delete(serverId));
+      this.dodoReconnects.set(serverId, p);
+      this.ctx.waitUntil(p);
+    }
+    if (waitMs <= 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([p, new Promise<void>((r) => { timer = setTimeout(r, waitMs); })]).finally(() => clearTimeout(timer));
+  }
+
+  /**
+   * Write the grant's client id back to the SDK's server row. agents 0.34
+   * saves the provider's client with every link, also one a swapped
+   * authorization server registered, and has no public setter for it. Best
+   * effort: without it, the next wake hides the grant and asks to sign in.
+   */
+  private restoreServerClientId(serverId: string, clientId: string): void {
+    try {
+      this.ctx.storage.sql.exec("UPDATE cf_agents_mcp_servers SET client_id = ? WHERE id = ?", clientId, serverId);
+    } catch (err) {
+      log("warn", "oauth mcp row clientId not restored", { serverId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  /**
+   * Expire the park when its link dies. Schedules are durable, so this also
+   * covers a hub restart. One expiry per server: a re-park with a new link
+   * cancels the old one. `idempotent` only at park time: a reschedule from
+   * inside the expiry callback would match its own still-running row and
+   * create nothing.
+   */
+  private async scheduleStepUpExpiry(serverId: string, authUrl: string, parkedAt: number, idempotent: boolean): Promise<boolean> {
+    const delaySeconds = Math.max(1, Math.ceil((parkedAt + STEP_UP_PARK_TTL_MS - Date.now()) / 1000) + 1);
+    try {
+      await this.schedule(delaySeconds, "expireStepUpPark", { serverId, authUrl }, { idempotent });
+    } catch (err) {
+      log("warn", "oauth mcp step-up expiry not scheduled", { serverId, error: err instanceof Error ? err.message : String(err) });
+      return false;
+    }
+    // Superseded links' expiries would be no-ops anyway (expireStepUpPark
+    // checks the link); cancelling them just keeps the schedule table short.
+    try {
+      const existing = (await this.listSchedules()) as Array<{ id: string; callback: string; payload: unknown }>;
+      for (const s of existing) {
+        const p = s.payload as { serverId?: string; authUrl?: string } | null;
+        if (s.callback === "expireStepUpPark" && p?.serverId === serverId && p.authUrl !== authUrl) await this.cancelSchedule(s.id);
+      }
+    } catch (err) {
+      log("warn", "oauth mcp old step-up expiry not cancelled", { serverId, error: err instanceof Error ? err.message : String(err) });
+    }
+    return true;
+  }
+
+  /**
+   * Schedule callback: a step-up park outlived its link (STEP_UP_PARK_TTL_MS).
+   * The SDK keeps a waiting server on its link until someone reconnects it,
+   * even once the link can't complete. Reconnect it: the SDK first forgets
+   * the saved auth_url, then connects on the grant (or asks for a fresh
+   * sign-in if none is left). Runs in the background so a hung server
+   * doesn't hold the hub's other schedules.
+   * A no-op once the park was approved, declined or replaced.
+   */
+  async expireStepUpPark(payload: { serverId: string; authUrl: string }): Promise<void> {
+    const { serverId, authUrl } = payload;
+    const parks = this.readStepUpParks();
+    const park = parks[serverId];
+    if (!park || park.authUrl !== authUrl) return;
+    if (!parkExpired(park)) {
+      if (!(await this.scheduleStepUpExpiry(serverId, authUrl, park.at, false))) this.flagUnscheduled(serverId, park);
+      return;
+    }
+    const { [serverId]: _expired, ...rest } = parks;
+    this.writeStepUpParks(rest);
+    // Approved, declined, removed, or the SDK saved another link since: not ours.
+    if (this.mcp.listServers().find((r) => r.id === serverId)?.auth_url !== authUrl) return;
+    await this.reconnectOnce(serverId, "step-up park expired", 0);
+  }
+
+  /**
+   * Mark a park whose expiry could not be scheduled, so the next call with
+   * its link or the next wake tries again. Only if the park is still that one:
+   * a call may have parked a new link during the failed schedule.
+   */
+  private flagUnscheduled(serverId: string, park: StepUpPark): void {
+    const parks = this.readStepUpParks();
+    const now = parks[serverId];
+    if (now?.authUrl !== park.authUrl || now.at !== park.at) return;
+    this.writeStepUpParks({ ...parks, [serverId]: { at: park.at, authUrl: park.authUrl, unscheduled: true } });
+  }
+
+  /**
+   * Wake: schedule the expiry of parks whose schedule failed. Parks exist
+   * only on the per-user hub; elsewhere this is one metadata read.
+   */
+  private rescheduleUnscheduledParks(): void {
+    let parks: StepUpParks;
+    try {
+      parks = this.readStepUpParks();
+    } catch (err) {
+      log("warn", "oauth mcp step-up parks unreadable on wake", { error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    for (const [serverId, park] of Object.entries(parks)) {
+      if (!park.unscheduled) continue;
+      void this.scheduleStepUpExpiry(serverId, park.authUrl, park.at, true)
+        .then((ok) => {
+          if (!ok) return;
+          const now = this.readStepUpParks();
+          const cur = now[serverId];
+          if (cur?.authUrl === park.authUrl && cur.at === park.at) this.writeStepUpParks({ ...now, [serverId]: { at: park.at, authUrl: park.authUrl } });
+        })
+        .catch((err: unknown) => log("warn", "oauth mcp step-up park not rescheduled on wake", { serverId, error: err instanceof Error ? err.message : String(err) }));
+    }
+  }
+
+  private readStepUpParks(): StepUpParks {
+    return parseStepUpParks(this.readMetadata(STEP_UP_PARKS_KEY));
+  }
+
+  private writeStepUpParks(parks: StepUpParks): void {
+    if (Object.keys(parks).length === 0) {
+      if (this.readMetadata(STEP_UP_PARKS_KEY) !== null) this.ctx.storage.sql.exec("DELETE FROM metadata WHERE key = ?", STEP_UP_PARKS_KEY);
+      return;
+    }
+    this.writeMetadata(STEP_UP_PARKS_KEY, JSON.stringify(parks));
   }
 
   /**
@@ -5756,6 +6234,48 @@ export class CodingAgent extends CodingAgentBase {
       log("warn", "loadOAuthToolsFromHub failed", { err: err instanceof Error ? err.message : String(err) });
       this.cachedOAuthTools = [];
     }
+  }
+
+  /** Hub RPC: does this server still wait for the person to approve a step-up? */
+  oauthStepUpPending(serverId: string): boolean {
+    return this.vettedStepUpLink(serverId) !== null;
+  }
+
+  /**
+   * The approval link a server waits on, if Dodo vetted it (a park for that
+   * exact link). Since agents 0.34 the SDK saves every re-authorization link
+   * as auth_url before Dodo sees it, also one the issuer pin refused, so the
+   * saved link alone is not enough. A park whose link was approved or
+   * declined stays in metadata until it expires; the saved auth_url is what
+   * still waits. A park past the link lifetime is never served, also when
+   * its expiry could not be scheduled.
+   */
+  vettedStepUpLink(serverId: string): string | null {
+    const saved = this.mcp.listServers().find((r) => r.id === serverId)?.auth_url;
+    const park = this.readStepUpParks()[serverId];
+    return saved && park?.authUrl === saved && !parkExpired(park) ? saved : null;
+  }
+
+  /** Hub RPC: `vettedStepUpLink` for every server that has one. */
+  vettedStepUpLinks(): Record<string, string> {
+    const parks = this.readStepUpParks();
+    const out: Record<string, string> = {};
+    for (const r of this.mcp.listServers()) {
+      const park = parks[r.id];
+      if (r.auth_url && park?.authUrl === r.auth_url && !parkExpired(park)) out[r.id] = r.auth_url;
+    }
+    return out;
+  }
+
+  private async oauthStepUpPendingViaHub(serverId: string): Promise<boolean> {
+    const ownerEmail = (this.readMetadata("owner_email") ?? "").trim().toLowerCase();
+    if (!ownerEmail) return true; // can't ask: keep the card
+    if ((this.name ?? "") === ownerEmail) return this.oauthStepUpPending(serverId);
+    const hubStub = await getAgentByName<Env, CodingAgent>(
+      this.env.CODING_AGENT as unknown as AgentNamespace<CodingAgent>,
+      ownerEmail,
+    );
+    return hubStub.oauthStepUpPending(serverId);
   }
 
   /**
@@ -6619,7 +7139,7 @@ export class CodingAgent extends CodingAgentBase {
       log("warn", "Scratch cleanup R2 sweep failed", { facetName: payload.facetName, err: err instanceof Error ? err.message : String(err) });
     }
     try {
-      this.deleteSubAgent(TaskAgent, payload.facetName);
+      await this.deleteSubAgent(TaskAgent, payload.facetName);
     } catch (err) {
       log("warn", "deleteSubAgent failed during scratch cleanup", { facetName: payload.facetName, err: err instanceof Error ? err.message : String(err) });
     }

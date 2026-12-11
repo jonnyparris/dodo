@@ -17,7 +17,9 @@ const CATALOG_BY_VENDOR: Record<string, PiCatalog> = {
 
 // Ids missing from pi-ai's bundled catalog, so their prices go unchecked.
 // Anything else must resolve.
-const UNCHECKED = new Set<string>();
+// - o3-mini, o4-mini: pi-ai 1.8 takes OpenAI's models from models.dev, which
+//   no longer lists them (12-10). Dodo keeps its own prices for them.
+const UNCHECKED = new Set<string>(["openai/o3-mini", "openai/o4-mini"]);
 
 function piModel(id: string) {
   const slash = id.indexOf("/");

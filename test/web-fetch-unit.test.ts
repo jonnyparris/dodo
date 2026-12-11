@@ -1,50 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { fakeClef } from "./helpers/fake-clef";
 import {
-  extractJevChoice,
-  extractJevNoul,
   quickActionBlockReason,
   triageUrls,
   type JevAi,
 } from "../src/browser/web-fetch";
-
-describe("extractJevNoul", () => {
-  it("extracts the noul probability", () => {
-    const response = { answers: { has_answer: { type: "noul", noul: 0.87 } } };
-    expect(extractJevNoul(response, "has_answer")).toBe(0.87);
-  });
-
-  it("returns null when the answer key is missing or the shape is wrong", () => {
-    expect(extractJevNoul({}, "has_answer")).toBeNull();
-    expect(extractJevNoul({ answers: { has_answer: { choice: "x" } } }, "has_answer")).toBeNull();
-    expect(
-      extractJevNoul({ answers: { has_answer: { noul: "high" } } }, "has_answer"),
-    ).toBeNull();
-  });
-});
-
-describe("extractJevChoice", () => {
-  it("extracts choice and probabilities", () => {
-    const response = {
-      answers: {
-        best_source: {
-          type: "choice",
-          choice: "1",
-          confidence: 0.9,
-          probabilities: { "0": 0.1, "1": 0.9 },
-        },
-      },
-    };
-    const choice = extractJevChoice(response, "best_source");
-    expect(choice?.choice).toBe("1");
-    expect(choice?.probabilities["1"]).toBe(0.9);
-  });
-
-  it("returns null on missing probabilities", () => {
-    expect(
-      extractJevChoice({ answers: { best_source: { choice: "1" } } }, "best_source"),
-    ).toBeNull();
-  });
-});
 
 describe("triageUrls", () => {
   const failingAi = {
@@ -53,7 +13,7 @@ describe("triageUrls", () => {
     },
   } as unknown as JevAi;
 
-  it("returns null (caller falls back) when Jev is unavailable", async () => {
+  it("returns null (caller falls back) when Clef is unavailable", async () => {
     const result = await triageUrls(failingAi, "query", [
       { url: "https://a.com", title: "A" },
       { url: "https://b.com", title: "B" },
@@ -62,27 +22,41 @@ describe("triageUrls", () => {
   });
 
   it("maps indexed probabilities back to URLs, sorted best-first", async () => {
-    const ai = {
-      run: async () => ({
-        answers: {
-          best_source: {
-            type: "choice",
-            choice: "1",
-            confidence: 0.9,
-            probabilities: { "0": 0.25, "1": 0.75 },
-          },
-        },
-      }),
-    } as unknown as JevAi;
+    const { ai, calls } = fakeClef({
+      best_source: {
+        type: "choice",
+        choice: "1",
+        confidence: 0.9,
+        probabilities: { "0": 0.25, "1": 0.75 },
+      },
+    });
 
-    const result = await triageUrls(ai, "what is X", [
+    const result = await triageUrls(ai as unknown as JevAi, "what is X", [
       { url: "https://a.com", title: "A" },
       { url: "https://b.com", title: "B", snippet: "about X" },
-    ]);
+    ], { gatewayId: "gw-1" });
     expect(result).not.toBeNull();
     expect(result?.picked).toBe("https://b.com");
     expect(result?.ranking[0].probability).toBe(0.75);
     expect(result?.ranking[1].url).toBe("https://a.com");
+    // Full Clef for triage (clef-flash is its fallback), on the session's gateway.
+    expect(calls[0]!.model).toBe("@cf/cloudflare/clef");
+    expect(calls[0]!.inputs.model).toBe("clef");
+    expect(calls[0]!.options.gateway?.id).toBe("gw-1");
+    expect(calls[0]!.inputs.state.candidates[0]).toEqual({ url: "https://a.com", title: "A" });
+  });
+
+  it("a stopped tool call ends as an abort, not a Clef outage", async () => {
+    const { ai } = fakeClef(() => new Promise<never>(() => {}));
+    const controller = new AbortController();
+    const pending = triageUrls(ai as unknown as JevAi, "q", [{ url: "https://a.com" }, { url: "https://b.com" }], { abortSignal: controller.signal });
+    setTimeout(() => controller.abort(), 20);
+    await expect(pending).rejects.toThrow(/abort/i);
+  });
+
+  it("returns null when Clef answers without probabilities", async () => {
+    const { ai } = fakeClef({ best_source: { type: "choice", choice: "1" } });
+    expect(await triageUrls(ai as unknown as JevAi, "q", [{ url: "https://a.com" }, { url: "https://b.com" }])).toBeNull();
   });
 });
 

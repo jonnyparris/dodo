@@ -2,6 +2,7 @@ import { tool } from "ai";
 import { WebFetchError, webFetchTool, type WebFetchToolOutput } from "agents/webfetch/ai-sdk";
 import { renderWebFetchPage } from "agents/webfetch";
 import { z } from "zod";
+import { CLEF_FLASH, CLEF_FULL, type ClefOptions, runClef } from "../clef";
 import { connectBrowser } from "./cdp-session";
 import { createDodoPageSource, isChallengePage, type BrowserMarkdownResult, type PageCache } from "./page-source";
 
@@ -14,7 +15,7 @@ import { createDodoPageSource, isChallengePage, type BrowserMarkdownResult, type
  *     under Dodo's name, fed by a source that falls back to Browser Run
  *     /markdown then CDP when a plain fetch is blocked or the page is
  *     JS-rendered (./page-source). Long pages are windowed with offset.
- *     Optionally verified against a query with a calibrated Clef `noul`
+ *     Optionally verified against a query with a calibrated Clef yes/no
  *     verdict so the agent can decide whether to keep browsing.
  *   browser_triage — rank candidate URLs by how likely each answers a
  *     question BEFORE spending any fetch. Pure Clef evaluation on metadata.
@@ -22,78 +23,6 @@ import { createDodoPageSource, isChallengePage, type BrowserMarkdownResult, type
  * Both complement (not replace) browser_execute: interactive pages
  * (login, clicks, screenshots, DOM inspection) still need full CDP.
  */
-
-interface JevNoulAnswer {
-  type: "noul";
-  noul: number;
-}
-
-interface JevChoiceAnswer {
-  type: "choice";
-  choice: string;
-  confidence: number;
-  probabilities: Record<string, number>;
-}
-
-function isJevNoul(value: unknown): value is JevNoulAnswer {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "noul" in value &&
-    typeof value.noul === "number"
-  );
-}
-
-function isJevChoice(value: unknown): value is JevChoiceAnswer {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "choice" in value &&
-    typeof value.choice === "string" &&
-    "probabilities" in value &&
-    typeof value.probabilities === "object" &&
-    value.probabilities !== null
-  );
-}
-
-/**
- * Extract the answers map from a Jev response. The binding (and REST API)
- * return a `{ state, result }` envelope whose `result` holds
- * `{ model, answers, usage }`; older deployments/docs showed the flat
- * `{ answers }` shape. Handle both.
- */
-function jevAnswers(response: Record<string, unknown>): Record<string, unknown> {
-  const direct = response.answers;
-  if (typeof direct === "object" && direct !== null) {
-    return direct as Record<string, unknown>;
-  }
-  const result = response.result;
-  if (typeof result === "object" && result !== null) {
-    const answers = (result as Record<string, unknown>).answers;
-    if (typeof answers === "object" && answers !== null) {
-      return answers as Record<string, unknown>;
-    }
-  }
-  return {};
-}
-
-/** Extract the `noul` probability from a Jev response, or null on mismatch. */
-export function extractJevNoul(
-  response: Record<string, unknown>,
-  key: string,
-): number | null {
-  const answer = jevAnswers(response)[key];
-  return isJevNoul(answer) ? answer.noul : null;
-}
-
-/** Extract the choice probabilities from a Jev response, or null on mismatch. */
-export function extractJevChoice(
-  response: Record<string, unknown>,
-  key: string,
-): JevChoiceAnswer | null {
-  const answer = jevAnswers(response)[key];
-  return isJevChoice(answer) ? answer : null;
-}
 
 /**
  * Browser Run quick-action binding. @cloudflare/workers-types doesn't ship
@@ -171,45 +100,48 @@ class BrowserHttpStatusError extends Error {
 const MARKDOWN_STATE_CHAR_LIMIT = 18000;
 
 /**
- * Decision models (Jev-API compatible). Clef-flash for "does this page answer
- * the query" (cheapest; 24k context, pages are capped at 18k chars). Full Clef
- * for URL triage, a retrieval-style pick where Clef-flash trails (BRIGHT 39 vs
- * Clef 46 / Jev 48); its state is tiny, so the price gap doesn't matter.
+ * Ask Clef whether the page content answers the query. Clef-flash: the
+ * cheapest, and its 24k context fits pages capped at 18k chars. Calls go
+ * through ../clef (experimental_decide), which falls back to full Clef.
+ * A Clef failure comes back as `hasAnswer: null` with a note; the caller's
+ * abort is rethrown.
  */
-const CLEF = "@cf/cloudflare/clef" as const;
-const CLEF_FLASH = "@cf/cloudflare/clef-flash" as const;
-
-/** Ask Clef whether the page content answers the query. */
 async function verifyPageAnswers(
   ai: JevAi,
   markdown: string,
   query: string,
+  clef: Omit<ClefOptions, "model"> = {},
 ): Promise<{ hasAnswer: number | null; note?: string }> {
   try {
-    const response = await ai.run(CLEF_FLASH, {
-      model: "clef-flash",
-      state: { query, page: markdown.slice(0, MARKDOWN_STATE_CHAR_LIMIT) },
-      questions: {
-        has_answer: {
-          type: "noul",
-          instructions: "Does `page` contain information that answers `query`?",
-          criteria: {
-            true: "The page contains facts, data, or an explanation that directly addresses the query",
-            false: "The page does not address the query — different topic, error page, paywall, or placeholder content",
+    const { answers } = await runClef(
+      ai as unknown as Ai,
+      {
+        state: { query, page: markdown.slice(0, MARKDOWN_STATE_CHAR_LIMIT) },
+        questions: {
+          has_answer: {
+            type: "boolean",
+            instructions: "Does `page` contain information that answers `query`?",
+            criteria: {
+              true: "The page contains facts, data, or an explanation that directly addresses the query",
+              false: "The page does not address the query — different topic, error page, paywall, or placeholder content",
+            },
           },
         },
       },
-    });
-    const noul = extractJevNoul(response, "has_answer");
-    return noul === null
-      ? { hasAnswer: null, note: "Clef returned an unexpected shape" }
-      : { hasAnswer: noul };
+      { ...clef, model: CLEF_FLASH },
+    );
+    const a = answers.has_answer;
+    return a?.type === "boolean"
+      ? { hasAnswer: a.probability }
+      : { hasAnswer: null, note: "Clef returned an unexpected shape" };
   } catch (error) {
+    // Stopped by the caller: end the tool call, don't report a Clef outage.
+    if (clef.abortSignal?.aborted) throw error;
     const message = error instanceof Error ? error.message : String(error);
     console.error("Clef page verification failed:", message);
     return {
       hasAnswer: null,
-      note: `Jev verification unavailable: ${message}`,
+      note: `Clef verification unavailable: ${message}`,
     };
   }
 }
@@ -228,12 +160,18 @@ export interface TriageResult {
 /**
  * Rank candidate URLs by likely relevance to the query. Judges metadata
  * only (url, title, snippet) — no fetching. Returns ranking sorted
- * best-first, or null when Jev fails (caller falls back to its own order).
+ * best-first, or null when Clef fails (caller falls back to its own order).
+ * The caller's abort is rethrown.
+ *
+ * Full Clef: a retrieval-style pick, where Clef-flash trails (BRIGHT 39 vs
+ * Clef 46); the state is tiny, so the price gap doesn't matter. Clef-flash
+ * is the fallback.
  */
 export async function triageUrls(
   ai: JevAi,
   query: string,
   candidates: TriageCandidate[],
+  clef: Omit<ClefOptions, "model"> = {},
 ): Promise<TriageResult | null> {
   const criteria: Record<string, string> = {};
   candidates.forEach((c, i) => {
@@ -241,34 +179,40 @@ export async function triageUrls(
   });
 
   try {
-    const response = await ai.run(CLEF, {
-      model: "clef",
-      state: { query, candidates },
-      questions: {
-        best_source: {
-          type: "choice",
-          instructions:
-            "Which candidate URL is most likely to contain a direct, authoritative answer to the query? Judge only by the URL, title, and snippet metadata in `state.candidates` — you cannot see the page contents.",
-          criteria,
+    const { answers } = await runClef(
+      ai as unknown as Ai,
+      {
+        // JSON only: the AI SDK refuses `undefined` fields in a JSON state.
+        state: { query, candidates: JSON.parse(JSON.stringify(candidates)) as unknown[] },
+        questions: {
+          best_source: {
+            type: "choice",
+            instructions:
+              "Which candidate URL is most likely to contain a direct, authoritative answer to the query? Judge only by the URL, title, and snippet metadata in `state.candidates` — you cannot see the page contents.",
+            criteria,
+          },
         },
       },
-    });
+      { ...clef, model: CLEF_FULL },
+    );
 
-    const choice = extractJevChoice(response, "best_source");
-    if (!choice) {
+    const choice = answers.best_source;
+    if (choice?.type !== "choice" || !choice.probabilities) {
       console.error("Clef triage returned an unexpected shape for best_source");
       return null;
     }
+    const probabilities = choice.probabilities;
 
     const ranking = candidates
       .map((c, i) => ({
         url: c.url,
-        probability: choice.probabilities[String(i)] ?? 0,
+        probability: probabilities[String(i)] ?? 0,
       }))
       .sort((a, b) => b.probability - a.probability);
 
     return { ranking, picked: ranking[0]?.url ?? candidates[0]?.url };
   } catch (error) {
+    if (clef.abortSignal?.aborted) throw error;
     console.error(
       "Clef triage failed:",
       error instanceof Error ? error.message : String(error),
@@ -401,16 +345,13 @@ async function fetchMarkdownViaBrowser(
 }
 
 /**
- * Minimal AI surface for Jev calls. Dodo's pinned workers-types only types
- * catalog models via `run<Name extends keyof AiModels>`; third-party models
- * like typesafe/jev aren't keys, so callers pass env.AI through JevAi (the
- * runtime accepts arbitrary model names — verified against this account).
+ * The Workers AI binding as these tools use it: `run` (Clef, through
+ * createAI in ../clef, which calls it with `returnRawResponse`) and
+ * `toMarkdown`. Dodo's pinned workers-types only type `run` for catalog
+ * models they know (keyof AiModels), so callers pass env.AI through this.
  */
 export interface JevAi {
-  run(
-    model: typeof CLEF | typeof CLEF_FLASH,
-    inputs: { model: "clef" | "clef-flash"; state: unknown; questions: Record<string, unknown> },
-  ): Promise<Record<string, unknown>>;
+  run(model: string, inputs: unknown, options?: unknown): Promise<unknown>;
   toMarkdown(
     files: MarkdownDocument,
     options?: ConversionRequestOptions,
@@ -421,6 +362,8 @@ export interface WebFetchToolsOptions {
   /** Browser Run binding. Optional: without it, reads are fetch-only. */
   browser?: Fetcher;
   ai: JevAi;
+  /** AI Gateway for the Clef calls (logs). Defaults to createAI's. */
+  clefGatewayId?: string;
   /** Test seam for the plain fetch. */
   fetch?: typeof fetch;
   /** Test seam; defaults to a shared per-isolate cache. */
@@ -557,7 +500,10 @@ export function createWebFetchTools(
         }
         const result: BrowserMarkdownOutput = { ...output };
         if (query && output.content.trim()) {
-          result.verdict = await verifyPageAnswers(options.ai, output.content, query);
+          result.verdict = await verifyPageAnswers(options.ai, output.content, query, {
+            gatewayId: options.clefGatewayId,
+            abortSignal: callOptions?.abortSignal,
+          });
         }
         return result;
       },
@@ -583,16 +529,22 @@ export function createWebFetchTools(
           .max(8)
           .describe("Candidate URLs from search results or your own list"),
       }),
-      execute: async ({
-        query,
-        candidates,
-      }: {
-        query: string;
-        candidates: TriageCandidate[];
-      }) => {
-        const result = await triageUrls(options.ai, query, candidates);
+      execute: async (
+        {
+          query,
+          candidates,
+        }: {
+          query: string;
+          candidates: TriageCandidate[];
+        },
+        callOptions?: { abortSignal?: AbortSignal },
+      ) => {
+        const result = await triageUrls(options.ai, query, candidates, {
+          gatewayId: options.clefGatewayId,
+          abortSignal: callOptions?.abortSignal,
+        });
         if (!result) {
-          return { error: "Jev triage unavailable (see worker logs) — fall back to your own judgement of the URLs." };
+          return { error: "Clef triage unavailable (see worker logs) — fall back to your own judgement of the URLs." };
         }
         return {
           query,

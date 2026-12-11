@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { WebFetchError } from "agents/webfetch";
 import { createDodoPageSource, isChallengePage, PageCache, type BrowserMarkdownFetcher } from "../src/browser/page-source";
 import { createWebFetchTools, renderBrowserMarkdown, type JevAi } from "../src/browser/web-fetch";
+import { fakeClef } from "./helpers/fake-clef";
 
 function stubFetch(
   body: BodyInit | null,
@@ -14,14 +15,15 @@ function stubFetch(
   }) as typeof fetch;
 }
 
-/** Workers AI stub: toMarkdown returns `data`; Clef returns `noul`. */
+/** Workers AI stub: toMarkdown returns `data`; Clef (raw run-path JSON) returns `noul`. */
 function stubAi(data: string, noul = 0.9, calls: string[] = []): JevAi {
+  const clef = fakeClef({ has_answer: { type: "noul", noul } }).ai as unknown as { run: JevAi["run"] };
   return {
     toMarkdown: async (file: MarkdownDocument | MarkdownDocument[]) => {
       calls.push((file as { name: string }).name);
       return { id: "1", name: "x", mimeType: "text/html", format: "markdown", tokens: 1, data };
     },
-    run: async () => ({ answers: { has_answer: { type: "noul", noul } } }),
+    run: clef.run,
   } as unknown as JevAi;
 }
 
@@ -354,6 +356,16 @@ describe("browser_markdown (agents/webfetch/ai-sdk)", () => {
     const output = await tool.execute({ url: "https://e.com/", query: "what is this" });
     expect(output).toMatchObject({ verdict: { hasAnswer: 0.83 } });
     expect(tool.toModelOutput({ output }).value).toContain("hasAnswer: 0.83");
+  });
+
+  it("a stopped call ends the tool as an abort instead of a Clef note", async () => {
+    const hung = fakeClef(() => new Promise<never>(() => {})).ai as unknown as { run: JevAi["run"] };
+    const ai = { ...stubAi(""), run: hung.run } as JevAi;
+    const tool = toolFor(ai, stubFetch(LONG_MD, { headers: { "content-type": "text/markdown" } }));
+    const controller = new AbortController();
+    const pending = (tool.execute as (i: unknown, o: unknown) => Promise<unknown>)({ url: "https://e.com/", query: "what is this" }, { toolCallId: "t", messages: [], abortSignal: controller.signal });
+    setTimeout(() => controller.abort(), 50);
+    await expect(pending).rejects.toThrow(/abort/i);
   });
 
   it("returns the SDK's model-facing error as error-text", async () => {
