@@ -338,7 +338,7 @@ describe("pi adapters", () => {
     const gpt = dodoModel("openai/gpt-5.4", config, {} as never);
     expect(gpt.cost).toMatchObject({ input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 0 });
     expect(gpt.cost.tiers).toEqual([expect.objectContaining({ inputTokensAbove: 272_000, input: 5, output: 22.5 })]);
-    expect(dodoModel("google/gemini-2.5-pro", config, {} as never).cost.tiers?.[0]?.inputTokensAbove).toBe(200_000);
+    expect(modelCost("google/gemini-3.1-pro-preview").tiers?.[0]?.inputTokensAbove).toBe(200_000);
     expect(modelCost("deepseek/deepseek-flash")).toMatchObject({ input: 0.3, output: 1.2, cacheRead: 0.006 });
     // Not in pi-ai's catalog: Dodo's prices, no cache price.
     expect(modelCost("@cf/deepseek-ai/deepseek-v4.1-flash-1017")).toEqual({ input: 0.3, output: 1.2, cacheRead: 0, cacheWrite: 0 });
@@ -348,12 +348,13 @@ describe("pi adapters", () => {
   });
 
   it("caps max_tokens to a Workers AI model's real window when Dodo's catalog doesn't list it", async () => {
-    // Qwen3 30B isn't in Dodo's catalog. It used to get the 128k default, so
-    // /compat sent max_tokens 32000 on top of the prompt into a 32,768 window
-    // and Workers AI 400'd the first turn (preview, 2026-10-22).
+    // Qwen3 30B (32,768) wasn't in Dodo's catalog. It used to get the 128k
+    // default, so /compat sent max_tokens 32000 on top of the prompt into its
+    // window and Workers AI 400'd the first turn (preview, 2026-10-22). Qwen3
+    // 30B is retired; Llama 3.3 70B (24,000) is the live small-window model.
     const config = { activeGateway: "ai-gateway" as const, opencodeBaseURL: "", aiGatewayBaseURL: "https://gw/v1" };
-    const m = dodoModel("@cf/qwen/qwen3-30b-a3b-fp8", config, {} as never);
-    expect(m.contextWindow).toBe(32_768);
+    const m = dodoModel("@cf/meta/llama-3.3-70b-instruct-fp8-fast", config, {} as never);
+    expect(m.contextWindow).toBe(24_000);
     expect(dodoModel("@cf/qwen/qwen2.5-coder-32b-instruct", config, {} as never).contextWindow).toBe(32_768); // Dodo's catalog
     expect(dodoModel("@cf/acme/not-a-model", config, {} as never).contextWindow).toBe(128_000); // neither catalog
 
@@ -367,8 +368,8 @@ describe("pi adapters", () => {
     await openAICompletionsApi().streamSimple(m as never, context, { apiKey: "k", fetch: capture }).result();
     const cap = body?.max_tokens ?? body?.max_completion_tokens;
     expect(cap).toBeDefined();
-    expect(cap!).toBeLessThan(32_000);
-    expect(cap! + prompt.length / 4).toBeLessThan(32_768);
+    expect(cap!).toBeLessThan(24_000);
+    expect(cap! + prompt.length / 4).toBeLessThan(24_000);
   });
 
   it("charges the long-context tier past 272k input tokens on GPT-5.4", () => {
@@ -581,7 +582,10 @@ describe("pi gateway wire: Workers AI through createAI's run path (WORKERS_AI_VI
     expect(m.provider).toBe(CREATE_AI_PROVIDER_ID);
     expect(m.id).toBe(KIMI);
     expect(m.reasoning).toBe(false);
-    expect(m.contextWindow).toBe(262_144);
+    // Not in Dodo's catalog: the window comes from pi-ai's Workers AI catalog.
+    // (pi-ai 1.8 dropped the models Workers AI retired 11-15, Kimi K2.6 among
+    // them, so check a live one.)
+    expect(dodoModel("@cf/qwen/qwen3.8-27b", config, env).contextWindow).toBe(262_144);
     expect(agentModelRef(KIMI, config, env)).toEqual({ provider: CREATE_AI_PROVIDER_ID, modelId: KIMI });
     const models = createModels();
     setDodoProvider(models, [KIMI], config, env);
@@ -872,14 +876,14 @@ describe("pi gateway wire: Workers AI through createAI's run path (WORKERS_AI_VI
     const { binding, runCalls } = fakeAIBinding(() => new Response("unexpected", { status: 500 }), () => reply());
     const env = { AI: binding, CLOUDFLARE_ACCOUNT_ID: "acct", WORKERS_AI_VIA_BINDING: "1" } as never;
     const models = createModels();
-    // Not in Dodo's catalog: pi-ai's Workers AI catalog says 32,768 tokens.
-    setDodoProvider(models, ["@cf/qwen/qwen3-30b-a3b-fp8"], config, env);
-    const m = models.getModel(CREATE_AI_PROVIDER_ID, "@cf/qwen/qwen3-30b-a3b-fp8")!;
-    expect(m.contextWindow).toBe(32_768);
+    // Not in Dodo's catalog: pi-ai's Workers AI catalog says 24,000 tokens.
+    setDodoProvider(models, ["@cf/meta/llama-3.3-70b-instruct-fp8-fast"], config, env);
+    const m = models.getModel(CREATE_AI_PROVIDER_ID, "@cf/meta/llama-3.3-70b-instruct-fp8-fast")!;
+    expect(m.contextWindow).toBe(24_000);
     await models.complete(m, { messages: [{ role: "user", content: "hi", timestamp: 0 }] });
     const cap = runCalls[0]!.inputs.max_tokens as number;
-    expect(cap).toBeGreaterThan(20_000);
-    expect(cap).toBeLessThan(32_768 - 4096);
+    expect(cap).toBeGreaterThan(11_000);
+    expect(cap).toBeLessThan(24_000 - 4096);
   });
 });
 

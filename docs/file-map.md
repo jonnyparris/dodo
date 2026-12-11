@@ -18,7 +18,7 @@ Source layout. `src/index.ts` is the entry point; everything else hangs off the 
 - `src/pi/engine.ts` — PiEngine: the agent loop on `@earendil-works/pi-durable` (Harness on DO SQLite, `pi_` tables), prompt ↔ submission map, transcript view, `piUnansweredMessage`. See `docs/adr/0002-pi-durable-foundation.md`
 - `src/pi/live-bridge.ts` — LiveBridge: renders the turn's `Conversation.watch()` view (entries + `pi.live`) as Dodo SSE events, and `PiTurnProgress` snapshots for the turn stall guard
 - `src/pi/models.ts` — Dodo gateways as a pi-ai `openai-completions` provider; Anthropic on AI Gateway (and `@cf/` with `WORKERS_AI_VIA_BINDING`, run path) as a createAI provider (`cloudflare`)
-- `src/cloudflare-ai.ts` — when the `AI` binding can stand in for the configured AI Gateway URL (`bindingGatewayId`), gateway log metadata, 429 wait on binding calls (main session only; subagents rely on the AI SDK's own 429 retries). Used by the createAI leg in `src/pi/models.ts` and `src/subagent-runner.ts`
+- `src/cloudflare-ai.ts` — when the `AI` binding can stand in for the configured AI Gateway URL (`bindingGatewayId`), gateway log metadata, 429 wait on binding calls (main session only; subagents rely on the AI SDK's own 429 retries). Used by the createAI leg in `src/pi/models.ts` and `src/subagent-runner.ts`, and by `src/clef.ts` (Clef decision calls)
 - `src/pi/tools.ts` — adapts AI SDK `tool()` objects to durable pi tools; `REPLAY_SAFE_TOOLS`
 - `src/pi/loop-guard.ts` — repeated-tool-call detection as a pi hook
 - `src/think-history.ts` / `src/transcript.ts` — read-only reader for pre-pi (Think-era) history, migrated lazily on the next prompt

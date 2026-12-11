@@ -102,6 +102,7 @@ import { epochToIso, nowEpoch, type SqlRow } from "./sql-helpers";
 import { TaskAgent, type TaskInvokeOpts, type TaskInvokeResult } from "./task-agent";
 import { DodoAgentBase } from "./agent-base";
 import { classifyImageIntent } from "./clef";
+import { bindingGatewayId } from "./cloudflare-ai";
 import type { FiberContext, FiberRecoveryContext, FiberRecoveryResult } from "agents";
 import type { SnapshotV2 } from "./transcript";
 import {
@@ -1414,7 +1415,10 @@ export class CodingAgent extends CodingAgentBase {
    */
   private async failInterruptedInlinePrompt(): Promise<void> {
     const promptId = this.control.readActivePromptId();
-    if (!promptId || this.readPromptFiberId(promptId) || this.hasFiberForPrompt(promptId)) return;
+    if (!promptId || this.readPromptFiberId(promptId) || (await this.hasFiberForPrompt(promptId))) return;
+    // Finished or replaced while we asked the SDK. lifecycle.finish would
+    // ignore it anyway; this keeps the warning below honest.
+    if (this.control.readActivePromptId() !== promptId) return;
     log("warn", "failing an inline prompt interrupted by a restart", { sessionId: this.sessionId(), promptId });
     try {
       await this.finishPrompt(promptId, { error: "Interrupted: the session restarted while this prompt was running", status: "failed" });
@@ -4118,20 +4122,29 @@ export class CodingAgent extends CodingAgentBase {
     return state;
   }
 
-  /** A live SDK fiber was started for this prompt (its fiber_id may not be on the prompt row yet). */
-  private hasFiberForPrompt(promptId: string): boolean {
-    const sql = this.ctx.storage.sql;
+  /**
+   * A live SDK fiber was started for this prompt (its fiber_id may not be on
+   * the prompt row yet). Asks the SDK: agents 0.35 keeps fibers in its Tasks
+   * store and drops `cf_agents_fibers` after carrying its rows over.
+   */
+  private async hasFiberForPrompt(promptId: string): Promise<boolean> {
     try {
-      if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cf_agents_fibers'").toArray().length) return false;
       // Only fibers the SDK will still recover; a terminal one will never finish the prompt.
-      return sql.exec(
-        "SELECT 1 FROM cf_agents_fibers WHERE status IN ('pending', 'running', 'interrupted') AND (CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.promptId') END) = ? LIMIT 1",
-        promptId,
-      ).toArray().length > 0;
+      const limit = 100; // the SDK's maximum
+      const live = await this.listFibers({ name: "runFiberPrompt", status: ["pending", "running", "interrupted"], limit });
+      // A full page may hide this prompt's fiber (newest first, no cursor):
+      // can't tell, so leave it alone. A session runs one prompt at a time,
+      // so 100 live prompt fibers means something else is already wrong.
+      if (live.some((fiber) => fiber.metadata?.promptId === promptId)) return true;
+      if (live.length >= limit) {
+        log("warn", "too many live prompt fibers to tell; leaving the active prompt alone", { sessionId: this.sessionId(), promptId, live: live.length });
+        return true;
+      }
+      return false;
     } catch (error) {
       // Can't tell: leave the prompt alone rather than fail a live one (if the
-      // table stays unreadable, the session stays busy until someone aborts).
-      log("warn", "could not read the fiber table", { sessionId: this.sessionId(), promptId, error: String(error) });
+      // ledger stays unreadable, the session stays busy until someone aborts).
+      log("warn", "could not list fibers", { sessionId: this.sessionId(), promptId, error: String(error) });
       return true;
     }
   }
@@ -4789,7 +4802,7 @@ export class CodingAgent extends CodingAgentBase {
       target = [last];
       context = "The assistant's previous message was an image it generated.";
     }
-    const { intent, pEdit } = await classifyImageIntent(this.env.AI, content, context);
+    const { intent, pEdit } = await classifyImageIntent(this.env.AI, content, context, { gatewayId: bindingGatewayId(this.piGatewayConfig(), this.env) });
     log("info", "image intent", { sessionId: this.sessionId(), intent, pEdit, newImages: Boolean(images?.length) });
     return intent === "edit" ? target : null;
   }
@@ -7123,7 +7136,7 @@ export class CodingAgent extends CodingAgentBase {
       log("warn", "Scratch cleanup R2 sweep failed", { facetName: payload.facetName, err: err instanceof Error ? err.message : String(err) });
     }
     try {
-      this.deleteSubAgent(TaskAgent, payload.facetName);
+      await this.deleteSubAgent(TaskAgent, payload.facetName);
     } catch (err) {
       log("warn", "deleteSubAgent failed during scratch cleanup", { facetName: payload.facetName, err: err instanceof Error ? err.message : String(err) });
     }

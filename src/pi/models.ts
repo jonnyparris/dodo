@@ -81,7 +81,7 @@ const VENDOR_CATALOGS: Record<string, Record<string, { cost?: ModelCost } | unde
 /**
  * Per-turn prices for a Dodo model id. pi-ai's vendor catalog wins when it
  * lists the model: it carries cache-read/write prices and long-context tiers
- * (GPT-5.4 above 272k, Gemini 2.5 Pro above 200k input tokens) that Dodo's
+ * (GPT-5.4 above 272k, Gemini 3.1 Pro above 200k input tokens) that Dodo's
  * catalog doesn't. Otherwise Dodo's catalog, with Anthropic's standard cache
  * multipliers for Anthropic ids and no cache price for the rest (unknown).
  * Input/output agree either way: test/model-catalog-prices-unit.test.ts.

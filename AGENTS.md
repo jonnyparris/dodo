@@ -94,7 +94,8 @@ Worker (Hono router + CF Access auth)
 +-- UserControl DO (one per user, idFromName(email))
 |   +-- user_config, sessions, memory_entries, tasks, key_envelope, encrypted_secrets, fork_snapshots
 +-- CodingAgent DO (one per session, extends Think<Env, DodoConfig>)
-|   +-- Think tables: assistant_sessions, assistant_messages, _think_config, cf_agents_fibers
+|   +-- Think tables: assistant_sessions, assistant_messages, _think_config
+|   +-- Legacy agents table: cf_agents_fibers (0.8.7 shape dropped by migrateLegacyFiberTable; agents 0.35 moves newer rows into the SDK's Tasks store)
 |   +-- Dodo tables: metadata, message_metadata, prompts, cron_jobs
 |   +-- Goal state: goal_text / goal_status / goal_turns_used in metadata (see docs/session-goals.md)
 |   +-- Workspace (@cloudflare/shell, SQLite + optional R2 spill)
