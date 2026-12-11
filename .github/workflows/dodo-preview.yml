@@ -19,6 +19,13 @@ name: dodo-preview
 # cannot delete or weaken the guard below, which inspects that same pull
 # request's config. The code and config that get deployed still come from the
 # pull request head (see the Checkout step).
+#
+# Since 2026-12-02 GitHub blocks pull_request_target on public repos unless an
+# Actions policy allows it. This repo has one, scoped to this file: "Allow
+# pull_request_target for dodo-preview" (Settings > Actions > Policies, id
+# 29787, allowed events pull_request_target + workflow_dispatch). Without it,
+# every PR run ends in `startup_failure` with 0s runtime. Renaming this file
+# breaks the policy's workflow_path, so update the policy if you rename it.
 
 on:
   workflow_dispatch:
