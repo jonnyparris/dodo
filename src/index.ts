@@ -120,6 +120,30 @@ async function readConfig(env: Env, email: string): Promise<AppConfig> {
 }
 
 /**
+ * Build the `x-dodo-*` gateway/model headers forwarded to the CodingAgent DO.
+ *
+ * Always pass the config of the user whose settings should win — for session
+ * routes that is the session owner, so a guest sharing a session can't swap
+ * the model or gateway out from under it.
+ *
+ * `imageModel` adds `x-dodo-image-model`; only the routes that can trigger
+ * image work send it, so every other route keeps inheriting the DO's stored
+ * value rather than overriding it with an empty string.
+ */
+function gatewayHeaders(config: AppConfig, options?: { imageModel?: boolean }): Record<string, string> {
+  const headers: Record<string, string> = {
+    "x-dodo-ai-base-url": config.aiGatewayBaseURL,
+    "x-dodo-gateway": config.activeGateway,
+    "x-dodo-model": config.model,
+  };
+  if (options?.imageModel) {
+    headers["x-dodo-image-model"] = config.replicateImageModel ?? "";
+  }
+  headers["x-dodo-opencode-base-url"] = config.opencodeBaseURL;
+  return headers;
+}
+
+/**
  * Determine the effective permission level for a user on a session.
  * - Session owner → "admin"
  * - Admin user → "admin"
@@ -820,10 +844,7 @@ app.post("/api/admin/autopilot/kickoff", adminGuard as never, async (c) => {
       "x-dodo-session-id": sessionId,
       "x-owner-email": owner,
       "x-author-email": owner,
-      "x-dodo-ai-base-url": ownerConfigRes.aiGatewayBaseURL,
-      "x-dodo-gateway": ownerConfigRes.activeGateway,
-      "x-dodo-model": ownerConfigRes.model,
-      "x-dodo-opencode-base-url": ownerConfigRes.opencodeBaseURL,
+      ...gatewayHeaders(ownerConfigRes),
     },
     method: "POST",
   });
@@ -1333,10 +1354,7 @@ app.post("/api/tasks/batch-dispatch", async (c) => {
         body: JSON.stringify({ content: lines.join("\n") }),
       });
       await proxyToAgent(promptReq, c.env, sessionId, "/prompt", {
-        "x-dodo-ai-base-url": config.aiGatewayBaseURL,
-        "x-dodo-gateway": config.activeGateway,
-        "x-dodo-model": config.model,
-        "x-dodo-opencode-base-url": config.opencodeBaseURL,
+        ...gatewayHeaders(config),
         "x-author-email": email,
         "x-owner-email": email,
       });
@@ -1447,10 +1465,7 @@ app.post("/api/tasks/:id/dispatch", async (c) => {
     body: JSON.stringify({ content: lines.join("\n") }),
   });
   await proxyToAgent(promptReq, c.env, sessionId, "/prompt", {
-    "x-dodo-ai-base-url": config.aiGatewayBaseURL,
-    "x-dodo-gateway": config.activeGateway,
-    "x-dodo-model": config.model,
-    "x-dodo-opencode-base-url": config.opencodeBaseURL,
+    ...gatewayHeaders(config),
     "x-author-email": email,
     "x-owner-email": email,
   });
@@ -2542,10 +2557,7 @@ app.post("/session/:id/message", async (c) => {
   const ownerEmail = c.get("sessionOwnerEmail") || email;
   const config = await readConfig(c.env, ownerEmail);
   return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/message", {
-    "x-dodo-ai-base-url": config.aiGatewayBaseURL,
-    "x-dodo-gateway": config.activeGateway,
-    "x-dodo-model": config.model,
-    "x-dodo-opencode-base-url": config.opencodeBaseURL,
+    ...gatewayHeaders(config),
     "x-author-email": email,
     "x-owner-email": ownerEmail,
   });
@@ -2561,11 +2573,7 @@ app.post("/session/:id/prompt", async (c) => {
   const ownerEmail = c.get("sessionOwnerEmail") || email;
   const config = await readConfig(c.env, ownerEmail);
   return proxyToAgent(c.req.raw, c.env, c.req.param("id"), "/prompt", {
-    "x-dodo-ai-base-url": config.aiGatewayBaseURL,
-    "x-dodo-gateway": config.activeGateway,
-    "x-dodo-model": config.model,
-    "x-dodo-image-model": config.replicateImageModel ?? "",
-    "x-dodo-opencode-base-url": config.opencodeBaseURL,
+    ...gatewayHeaders(config, { imageModel: true }),
     "x-author-email": email,
     "x-owner-email": ownerEmail,
   });
