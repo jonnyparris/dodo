@@ -134,6 +134,21 @@ const SETTINGS: HarnessSettings = {
   toolExecution: "parallel",
 };
 
+/**
+ * Prompt tokens for one model step: the uncached input plus prompt-cache
+ * reads and writes.
+ *
+ * With prompt caching the provider reports only the uncached tail in
+ * `usage.input` and bills the rest of the prompt as `cacheRead` (and
+ * `cacheWrite` when the cache entry is created). Summing `input` alone
+ * reports ~145 tokens for a 29k-token prompt, which is what the per-message
+ * badge, the usage totals and the session summary all read.
+ */
+export function stepInputTokens(usage: AssistantMessage["usage"] | undefined): number {
+  if (!usage) return 0;
+  return (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+}
+
 function textOf(message: AssistantMessage | UserMessage | undefined): string {
   if (!message) return "";
   const content = message.content;
@@ -349,9 +364,9 @@ export class PiEngine {
         const m = event.entry.model?.[0] as AssistantMessage | undefined;
         if (m?.stopReason !== "aborted" && m?.stopReason !== "error") emitText(textOf(m));
         acc.streamed = "";
-        acc.input += m?.usage?.input ?? 0;
+        acc.input += stepInputTokens(m?.usage);
         acc.output += m?.usage?.output ?? 0;
-        if (m?.usage) acc.context = (m.usage.input ?? 0) + (m.usage.cacheRead ?? 0) + (m.usage.cacheWrite ?? 0);
+        if (m?.usage) acc.context = stepInputTokens(m.usage);
         return;
       }
       case "tool_execution_start":

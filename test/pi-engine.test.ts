@@ -1,11 +1,12 @@
 import { runInDurableObject } from "cloudflare:test";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Env } from "../src/types";
 import { env } from "cloudflare:workers";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { tool, zodSchema } from "ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { entriesToMessages, PiEngine, type PiEngineHost } from "../src/pi/engine";
+import { entriesToMessages, PiEngine, type PiEngineHost, stepInputTokens } from "../src/pi/engine";
 import { buildToolsExtension, modelOutputToContent, REPLAY_SAFE_TOOLS } from "../src/pi/tools";
 import { agentModelRef, dodoModel, gatewayHeaders, setDodoProvider } from "../src/pi/models";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -118,6 +119,46 @@ describe("PiEngine", () => {
     });
   });
 
+  // Regression: with prompt caching the provider reports only the uncached
+  // tail in `usage.input` and the rest of the prompt as `cacheRead`. Counting
+  // `input` alone showed "145 in" for a ~29k-token prompt (and under-reported
+  // the session totals the same way).
+  it("counts prompt-cache reads in tokenInput, not just the uncached tail", async () => {
+    const stub = (env as unknown as Env).CODING_AGENT.get((env as unknown as Env).CODING_AGENT.idFromName("pi-engine-cache-1"));
+    await runInDurableObject(stub, async (_i, state) => {
+      const faux = fauxProvider();
+      const cachedStep = {
+        role: "assistant",
+        content: [{ type: "text", text: "Cached answer." }],
+        api: "faux",
+        provider: "faux",
+        model: "faux-1",
+        usage: {
+          input: 145,
+          output: 7,
+          cacheRead: 29_000,
+          cacheWrite: 0,
+          totalTokens: 29_152,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        timestamp: 0,
+      } as unknown as AssistantMessage;
+      faux.setResponses([cachedStep]);
+      const engine = new PiEngine(host(state.storage, faux, []));
+      const result = await engine.run({
+        promptId: "p-cache",
+        prepare: async () => ({ content: "hi", entry: entry("hi") }),
+        tools: await buildToolsExtension({}),
+      });
+      expect(result.status).toBe("done");
+      expect(result.tokenInput).toBe(29_145);
+      expect(result.tokenOutput).toBe(7);
+      expect(result.contextTokens).toBe(29_145);
+      await engine.close();
+    });
+  });
+
   it("abort settles the prompt as unanswered", async () => {
     const stub = (env as unknown as Env).CODING_AGENT.get((env as unknown as Env).CODING_AGENT.idFromName("pi-engine-3"));
     await runInDurableObject(stub, async (_i, state) => {
@@ -166,6 +207,21 @@ describe("pi adapters", () => {
     expect(REPLAY_SAFE_TOOLS.has("read")).toBe(true);
     expect(REPLAY_SAFE_TOOLS.has("git_push")).toBe(false);
     expect(REPLAY_SAFE_TOOLS.has("write")).toBe(false);
+  });
+
+  it("stepInputTokens adds cache reads and writes to the uncached input", () => {
+    const usage = (input: number, cacheRead: number, cacheWrite: number) => ({
+      input,
+      output: 0,
+      cacheRead,
+      cacheWrite,
+      totalTokens: input + cacheRead + cacheWrite,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    });
+    expect(stepInputTokens(undefined)).toBe(0);
+    expect(stepInputTokens(usage(145, 29_000, 0))).toBe(29_145);
+    expect(stepInputTokens(usage(145, 0, 29_000))).toBe(29_145);
+    expect(stepInputTokens(usage(0, 0, 0))).toBe(0);
   });
 
   it("maps gateway config to an openai-completions model with Anthropic cache markers", () => {
