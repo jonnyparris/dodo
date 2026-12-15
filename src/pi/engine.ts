@@ -144,6 +144,20 @@ function textOf(message: AssistantMessage | UserMessage | undefined): string {
     .join("");
 }
 
+/**
+ * Prompt tokens a model step actually read.
+ *
+ * With prompt caching the provider reports the cached part separately: pi's
+ * `usage.input` is only the uncached remainder (`prompt_tokens - cacheRead -
+ * cacheWrite` for openai-completions). Counting `input` alone under-reports a
+ * warm turn by orders of magnitude — "145 in" for a 29k-token prompt that was
+ * almost all cache hits — so cache reads and writes belong in the total.
+ */
+export function promptTokens(usage: AssistantMessage["usage"] | undefined): number {
+  if (!usage) return 0;
+  return (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+}
+
 interface BridgeState {
   steps: number;
   input: number;
@@ -349,9 +363,9 @@ export class PiEngine {
         const m = event.entry.model?.[0] as AssistantMessage | undefined;
         if (m?.stopReason !== "aborted" && m?.stopReason !== "error") emitText(textOf(m));
         acc.streamed = "";
-        acc.input += m?.usage?.input ?? 0;
+        acc.input += promptTokens(m?.usage);
         acc.output += m?.usage?.output ?? 0;
-        if (m?.usage) acc.context = (m.usage.input ?? 0) + (m.usage.cacheRead ?? 0) + (m.usage.cacheWrite ?? 0);
+        if (m?.usage) acc.context = promptTokens(m.usage);
         return;
       }
       case "tool_execution_start":

@@ -118,6 +118,37 @@ describe("PiEngine", () => {
     });
   });
 
+  it("counts cached prompt tokens in a turn's input total", async () => {
+    const stub = (env as unknown as Env).CODING_AGENT.get((env as unknown as Env).CODING_AGENT.idFromName("pi-engine-cache"));
+    await runInDurableObject(stub, async (_i, state) => {
+      const faux = fauxProvider();
+      // A warm turn: the provider bills 145 uncached input tokens against a
+      // ~29k prompt, the rest served from its prompt cache.
+      const warm = fauxAssistantMessage([fauxText("Cached answer.")]);
+      warm.usage = {
+        input: 145,
+        output: 12,
+        cacheRead: 28_000,
+        cacheWrite: 900,
+        totalTokens: 29_057,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      };
+      faux.setResponses([warm]);
+      const engine = new PiEngine(host(state.storage, faux, []));
+      const result = await engine.run({
+        promptId: "p1",
+        prepare: async () => ({ content: "cached?", entry: entry("cached?") }),
+        tools: await buildToolsExtension({}),
+      });
+      expect(result.status).toBe("done");
+      // input + cacheRead + cacheWrite, not the 145-token uncached remainder.
+      expect(result.tokenInput).toBe(29_045);
+      expect(result.tokenOutput).toBe(12);
+      expect(result.contextTokens).toBe(29_045);
+      await engine.close();
+    });
+  });
+
   it("abort settles the prompt as unanswered", async () => {
     const stub = (env as unknown as Env).CODING_AGENT.get((env as unknown as Env).CODING_AGENT.idFromName("pi-engine-3"));
     await runInDurableObject(stub, async (_i, state) => {
